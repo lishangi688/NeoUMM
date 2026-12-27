@@ -30,7 +30,7 @@ namespace UnityModManagerNet
 
             const string BuiltInFont = "settings.font_builtin";
 
-            static Font regularFont, strongFont, fieldFont;
+            static Font regularFont, strongFont, fieldFont, bundledFieldFont;
             static FontStyle strongStyle;
 
             // The manager draws with its own copy of the skin, so the game's and other mods' IMGUI keep Unity's.
@@ -121,8 +121,7 @@ namespace UnityModManagerNet
                 s.textField.padding = Pad(8, 8, 0, 0);
                 s.textField.alignment = TextAnchor.MiddleLeft;
                 s.textField.wordWrap = false;
-                if (fieldFont != null)
-                    s.textField.font = s.textArea.font = fieldFont;
+                SetFieldFont();
                 s.settings.cursorColor = cTextStrong;
                 s.settings.selectionColor = new Color(cAccent.r / 255f, cAccent.g / 255f, cAccent.b / 255f, 0.35f);
 
@@ -424,6 +423,14 @@ namespace UnityModManagerNet
             }
             static string loadedFont = "";
 
+            private void SetFieldFont()
+            {
+                // IMGUI checks HasCharacter on KeyDown. Use the bundled font for drawing and hit testing.
+                var font = Event.current.type == EventType.KeyDown || bundledFieldFont == null ? fieldFont : bundledFieldFont;
+                if (mSkin.textField.font != font)
+                    mSkin.textField.font = mSkin.textArea.font = font;
+            }
+
             private void LoadFonts()
             {
                 var name = Params.UIFont ?? "";
@@ -436,6 +443,7 @@ namespace UnityModManagerNet
                 if (regularFont != null && key == loadedFont)
                     return;
                 loadedFont = key;
+                bundledFieldFont = null;
                 LoadLabelFonts(name, files);
                 // IMGUI filters typed characters through Font.HasCharacter, including composing Hangul.
                 fieldFont = SupportsFieldText(regularFont, zhCn) ? regularFont : LoadFieldFont(zhCn);
@@ -487,6 +495,7 @@ namespace UnityModManagerNet
                         if (strongFont != null)
                             strongFont.hideFlags = HideFlags.HideAndDontSave;
                         strongStyle = FontStyle.Normal;
+                        bundledFieldFont = regularFont;
                         return;
                     }
                     catch (Exception e)

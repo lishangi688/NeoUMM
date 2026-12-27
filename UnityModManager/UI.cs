@@ -314,6 +314,7 @@ namespace UnityModManagerNet
 #endif
                 }
                 GUI.skin = mSkin;
+                SetFieldFont();
 #if IL2CPP
                 Il2CppCompat.ClearScrollStack();
 #endif
@@ -663,6 +664,7 @@ namespace UnityModManagerNet
             {
                 GUI.SetNextControlName(name);
                 var field = WithIcon(search);
+                field.font = mSkin.textField.font;
                 query = GUILayout.TextField(query, field, GUILayout.Width(Mathf.Min(Scale(320), mWindowSize.x * fraction)));
                 var rect = GUILayoutUtility.GetLastRect();
                 DrawIcon(Icon.Search, rect.x + field.padding.left, rect.center.y, search, cText3);

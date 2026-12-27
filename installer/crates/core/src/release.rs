@@ -26,6 +26,8 @@ pub struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: u64,
     /// `sha256:<hex>`.
     #[serde(default)]
     digest: Option<String>,
@@ -73,64 +75,88 @@ impl Release {
     /// The old files are kept as `<name>.old` until the next start ([`clean_old`]): a running program
     /// can be renamed, but on Windows not deleted. Returns the files replaced; the new ones run from the next start.
     pub fn install(&self) -> Result<Vec<PathBuf>> {
+        self.install_with_progress(|_| {})
+    }
+
+    pub fn install_with_progress(&self, mut progress: impl FnMut(u8)) -> Result<Vec<PathBuf>> {
         if let Some(appimage) = appimage_path() {
-            return self.install_appimage(&appimage);
+            return self.install_appimage(&appimage, &mut progress);
         }
         let exe = std::env::current_exe()?;
         let dir = exe.parent().context("no folder for this program")?;
-        self.install_in(dir)
+        self.install_in(dir, &mut progress)
     }
 
-    pub(crate) fn install_appimage(&self, appimage: &Path) -> Result<Vec<PathBuf>> {
+    fn install_appimage(&self, appimage: &Path, progress: &mut dyn FnMut(u8)) -> Result<Vec<PathBuf>> {
         let file = format!("NeoUMM-{}.AppImage", platform());
-        let asset = self.assets.iter().find(|a| a.name == file).with_context(|| format!("release {} has no {file}", self.version))?;
-        let bytes = get(&asset.browser_download_url)?;
-        if let Some(want) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
-            let sha = crate::hash::sha256_bytes(&bytes);
-            if !sha.eq_ignore_ascii_case(want) {
-                bail!("{file}: sha256 {sha} is not the {want} the release lists");
-            }
-        }
-        replace(appimage, &bytes)?;
-        Ok(vec![appimage.to_path_buf()])
+        self.install_files(vec![(file, vec![appimage.to_owned()])], progress)
     }
 
-    pub(crate) fn install_in(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+    fn install_in(&self, dir: &Path, progress: &mut dyn FnMut(u8)) -> Result<Vec<PathBuf>> {
         let ext = if cfg!(windows) { ".exe" } else { "" };
         let plat = platform();
-        // Every file is downloaded and checked before any is replaced: never one program new and the other old.
-        let mut got = Vec::new();
+        let mut files = Vec::new();
         for name in ["neoumm-installer", "neoumm"] {
             let file = format!("{name}-{plat}{ext}");
-            let mut targets = Vec::new();
-            for cand in [format!("{name}{ext}"), file.clone()] {
-                let path = dir.join(cand);
-                if path.is_file() && !targets.contains(&path) {
-                    targets.push(path);
-                }
+            let targets: Vec<_> = [dir.join(format!("{name}{ext}")), dir.join(&file)].into_iter().filter(|p| p.is_file()).collect();
+            if !targets.is_empty() {
+                files.push((file, targets));
             }
-            if targets.is_empty() {
-                continue;
-            }
+        }
+        if files.is_empty() {
+            bail!("no NeoUMM program in {}", dir.display());
+        }
+        self.install_files(files, progress)
+    }
+
+    fn install_files(&self, files: Vec<(String, Vec<PathBuf>)>, progress: &mut dyn FnMut(u8)) -> Result<Vec<PathBuf>> {
+        let plan = files.into_iter().map(|(file, targets)| {
             let asset = self.assets.iter().find(|a| a.name == file).with_context(|| format!("release {} has no {file}", self.version))?;
-            let bytes = get(&asset.browser_download_url)?;
+            Ok((asset, targets))
+        }).collect::<Result<Vec<_>>>()?;
+        // Count each download once even when both executable names are present.
+        let single = plan.len() == 1;
+        let total: u128 = plan.iter().map(|(a, _)| a.size as u128).sum();
+        let known = plan.iter().all(|(a, _)| a.size > 0);
+        let (mut done, mut last) = (0u128, 0);
+        let mut got = Vec::new();
+        for (asset, targets) in plan {
+            let file = &asset.name;
+            let size = asset.size as u128;
+            let mut report = |percent: u8| {
+                let value = if single { percent } else if known {
+                    ((done * 100 + size * percent as u128) / total) as u8
+                } else { return };
+                if value > last {
+                    progress(value);
+                    last = value;
+                }
+            };
+            let url = &asset.browser_download_url;
+            let bytes = if url.starts_with("file://") {
+                get(url)?
+            } else {
+                crate::provider::fetch_with_progress(url, Some(asset.size), &mut report)?.0
+            };
             if let Some(want) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
                 let sha = crate::hash::sha256_bytes(&bytes);
                 if !sha.eq_ignore_ascii_case(want) {
                     bail!("{file}: sha256 {sha} is not the {want} the release lists");
                 }
             }
+            report(100);
+            done += size;
+            got.push((targets, bytes));
+        }
+        // Verify every download before replacing either program.
+        let mut replaced = Vec::new();
+        for (targets, bytes) in got {
             for path in targets {
-                got.push((path, bytes.clone()));
+                replace(&path, &bytes)?;
+                replaced.push(path);
             }
         }
-        if got.is_empty() {
-            bail!("no NeoUMM program in {}", dir.display());
-        }
-        for (path, bytes) in &got {
-            replace(path, bytes)?;
-        }
-        Ok(got.into_iter().map(|(p, _)| p).collect())
+        Ok(replaced)
     }
 }
 
@@ -232,12 +258,24 @@ mod tests {
             url: String::new(),
             assets: vec![Asset {
                 name: bin_name.clone(),
+                size: 7,
                 browser_download_url: format!("file://{}", payload.display()),
                 digest: Some(format!("sha256:{}", crate::hash::sha256_bytes(b"new-bin"))),
             }],
         };
-        let replaced = rel.install_in(t.path()).unwrap();
-        assert_eq!(replaced, vec![bin.clone()]);
+        let cli = t.path().join(format!("neoumm{ext}"));
+        std::fs::write(&cli, b"old").unwrap();
+        let cli_payload = t.path().join("cli.bin");
+        std::fs::write(&cli_payload, b"new").unwrap();
+        let mut rel = rel;
+        rel.assets.push(Asset {
+            name: format!("neoumm-{plat}{ext}"), size: 3,
+            browser_download_url: format!("file://{}", cli_payload.display()), digest: None,
+        });
+        let mut events = Vec::new();
+        let replaced = rel.install_in(t.path(), &mut |p| events.push(p)).unwrap();
+        assert_eq!(events, [70, 100]);
+        assert_eq!(replaced, vec![bin.clone(), cli]);
         assert_eq!(std::fs::read(&bin).unwrap(), b"new-bin");
         assert!(old(&bin).is_file());
         clean_old_in(t.path());
@@ -256,11 +294,12 @@ mod tests {
             url: String::new(),
             assets: vec![Asset {
                 name: format!("NeoUMM-{}.AppImage", platform()),
+                size: 12,
                 browser_download_url: format!("file://{}", payload.display()),
                 digest: Some(format!("sha256:{}", crate::hash::sha256_bytes(b"new-appimage"))),
             }],
         };
-        let replaced = rel.install_appimage(&appimage).unwrap();
+        let replaced = rel.install_appimage(&appimage, &mut |_| {}).unwrap();
         assert_eq!(replaced, vec![appimage.clone()]);
         assert_eq!(std::fs::read(&appimage).unwrap(), b"new-appimage");
         assert_eq!(std::fs::read(old(&appimage)).unwrap(), b"old-appimage");

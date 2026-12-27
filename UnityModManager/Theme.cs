@@ -71,6 +71,7 @@ namespace UnityModManagerNet
                         Destroy(paintedTextures[i]);
                 }
                 paintedTextures.Clear();
+                updateRings.Clear();
                 LoadFonts();
                 LoadIconFont();
                 var body = globalFontSize;

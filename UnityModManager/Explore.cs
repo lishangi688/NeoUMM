@@ -30,7 +30,7 @@ namespace UnityModManagerNet
             // "--option=value", so one starting with '-' can't become a flag.
             public static string Word(string text) => "\"" + (text ?? "").Replace("\"", "").Replace("\\", "").Trim() + "\"";
 
-            static int Run(string args, int timeout, out string output, out string error, Action<string> onLine = null)
+            static int Run(string args, int timeout, out string output, out string error, Action<string> onLine = null, Action<int> progress = null)
             {
                 // Avoid a trailing backslash escaping the closing quote in Windows argv parsing.
                 var gameArg = root.Length > 3 ? root.TrimEnd('\\', '/') : root.EndsWith("\\", StringComparison.Ordinal) ? root + "\\" : root;
@@ -44,11 +44,23 @@ namespace UnityModManagerNet
                     StandardErrorEncoding = Encoding.UTF8,
                     WorkingDirectory = root,
                 };
+                if (progress != null)
+                    info.EnvironmentVariables["NEOUMM_PROGRESS"] = "1";
                 using (var p = Process.Start(info))
                 {
                     // Both are read as they come: a full pipe nobody reads would stop the program.
                     var err = new StringBuilder();
-                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (err) err.AppendLine(e.Data); };
+                    p.ErrorDataReceived += (s, e) =>
+                    {
+                        const string prefix = "NEOUMM_PROGRESS ";
+                        if (e.Data == null) return;
+                        if (progress != null && e.Data.StartsWith(prefix, StringComparison.Ordinal)
+                            && int.TryParse(e.Data.Substring(prefix.Length), out var value) && value >= -1 && value <= 100)
+                        {
+                            lock (done) done.Enqueue(() => progress(value));
+                        }
+                        else lock (err) err.AppendLine(e.Data);
+                    };
                     p.BeginErrorReadLine();
                     string text = null;
                     var read = new Thread(() =>
@@ -80,7 +92,7 @@ namespace UnityModManagerNet
             }
 
             /// <summary>Runs a command in the background; <paramref name="then"/> gets (worked, output or error) on the main thread.</summary>
-            public static void Ask(string args, Action<bool, string> then, Action<string> onLine = null)
+            public static void Ask(string args, Action<bool, string> then, Action<string> onLine = null, Action<int> progress = null)
             {
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
@@ -88,7 +100,7 @@ namespace UnityModManagerNet
                     string text;
                     try
                     {
-                        ok = Run(args, 120000, out var output, out var error, onLine) == 0;
+                        ok = Run(args, 120000, out var output, out var error, onLine, progress) == 0;
                         text = ok ? output : error;
                     }
                     catch (Exception e)
@@ -296,16 +308,22 @@ namespace UnityModManagerNet
             bool mExploreMore, mExploreBusy;
             // Installs asked for in this run: slug to null (working), "" (queued) or the error.
             readonly Dictionary<string, string> mInstalls = new Dictionary<string, string>();
+            readonly Dictionary<string, int> mInstallProgress = new Dictionary<string, int>();
             // The branch picked for a mod in this run: slug to its name.
             readonly Dictionary<string, string> mBranches = new Dictionary<string, string>();
 
             // Updates the installer knows of (mods it installed), and whether a check or an install of them runs.
             FoundUpdate[] mUpdates = new FoundUpdate[0];
-            bool mUpdatesBusy;
+            bool mUpdatesBusy, mUpdatesInstall;
+            bool mUpdatesFailed;
+            int mUpdateProgress = -1;
+            float mUpdatesCurrentUntil;
             // A NeoUMM release newer than this one, which the installer updates to.
             string mNewRelease;
             string mNewReleaseUrl;
             bool mReleaseUpdating;
+            int mReleaseProgress = -1;
+            bool mReleaseFailed;
             bool mReleaseQueued;
             static bool mPendingWatcherStarted;
 
@@ -382,13 +400,15 @@ namespace UnityModManagerNet
                 if (mod == null || string.IsNullOrEmpty(mod.slug))
                     return;
                 mInstalls[mod.slug] = null;
+                mInstallProgress[mod.slug] = -1;
                 var branch = string.IsNullOrEmpty(picked) ? "" : " --branch=" + Installer.Word(picked);
                 Installer.Ask("install --provider=" + Installer.Word(mod.provider) + branch + " -- " + Installer.Word(mod.slug), (ok, text) =>
                 {
                     mInstalls[mod.slug] = ok ? "" : (string.IsNullOrEmpty(text) ? "failed" : text);
+                    mInstallProgress.Remove(mod.slug);
                     if (!ok)
                         Logger.Error($"Installing {mod.name}: {text}");
-                });
+                }, progress: p => mInstallProgress[mod.slug] = p);
             }
 
             /// <summary>Asks the installer for updates of the mods it installed; <paramref name="install"/> also queues them.</summary>
@@ -397,23 +417,31 @@ namespace UnityModManagerNet
                 if (!Installer.Available || mUpdatesBusy)
                     return;
                 mUpdatesBusy = true;
+                mUpdatesInstall = install;
+                mUpdateProgress = -1;
+                mUpdatesFailed = false;
+                mUpdatesCurrentUntil = 0;
                 Installer.Ask("--json update" + (install ? " --all" : ""), (ok, text) =>
                 {
                     mUpdatesBusy = false;
                     var found = ok ? TinyJson.JSONParser.FromJson<FoundUpdates>(text) : null;
                     if (found == null || found.updates == null)
                     {
+                        mUpdatesFailed = true;
                         Logger.Log("Could not check mod updates with the installer: " + text);
                         return;
                     }
-                    if (found.errors != null && found.errors.Count > 0)
+                    mUpdatesFailed = found.errors != null && found.errors.Count > 0;
+                    if (mUpdatesFailed)
                         Logger.Log("Could not check all mod updates: " + string.Join("\n", found.errors.ToArray()));
                     else
                         Params.LastInstallerUpdateCheck = DateTime.Now;
                     mUpdates = found.updates.ToArray();
+                    if (!mUpdatesFailed && mUpdates.Length == 0)
+                        mUpdatesCurrentUntil = Time.realtimeSinceStartup + 2f;
                     foreach (var u in mUpdates)
                         Logger.Log(!string.IsNullOrEmpty(u.error) ? $"Update of {u.name} failed: {u.error}" : $"Update: {u.name} {u.from} -> {u.to}" + (u.queued ? " (installed at the next start)" : ""));
-                });
+                }, progress: p => mUpdateProgress = p);
             }
 
             /// <summary>Checks for a newer NeoUMM release via the installer, falling back to GitHub Releases directly.</summary>
@@ -450,13 +478,17 @@ namespace UnityModManagerNet
                 if (!Installer.Available || mReleaseUpdating || mReleaseQueued)
                     return;
                 mReleaseUpdating = true;
+                mReleaseFailed = false;
+                mReleaseProgress = -1;
                 var target = mNewRelease;
                 Logger.Log($"Updating NeoUMM to {target}...");
                 Installer.Ask("self-update", (ok, text) =>
                 {
+                    mReleaseProgress = -1;
                     if (!ok)
                     {
                         mReleaseUpdating = false;
+                        mReleaseFailed = true;
                         Logger.Error($"NeoUMM self-update failed: {text}");
                         return;
                     }
@@ -465,6 +497,7 @@ namespace UnityModManagerNet
                         mReleaseUpdating = false;
                         if (!ok2)
                         {
+                            mReleaseFailed = true;
                             Logger.Error($"NeoUMM runtime update failed: {text2}");
                             return;
                         }
@@ -473,7 +506,7 @@ namespace UnityModManagerNet
                             mPendingWatcherStarted = Installer.StartDetached("apply-pending --wait-close");
                         Logger.Log($"NeoUMM {target} update queued (will apply when the game closes).");
                     });
-                });
+                }, progress: p => mReleaseProgress = p);
             }
 
             void CheckReleaseDirect()
@@ -507,19 +540,17 @@ namespace UnityModManagerNet
                     GUILayout.BeginHorizontal();
                     if (mReleaseQueued)
                     {
-                        IconLabel(Icon.Update, T("updates.neoumm_queued", "version", newRelease), inlineAccent, GUILayout.ExpandWidth(false));
+                        IconLabel(Icon.Apply, T("updates.neoumm_queued", "version", newRelease), inlineAccent, GUILayout.ExpandWidth(false));
                     }
                     else if (mReleaseUpdating)
                     {
-                        IconLabel(Icon.Update, T("updates.neoumm_updating", "version", newRelease), inlineAccent, GUILayout.ExpandWidth(false));
-                        GUILayout.FlexibleSpace();
-                        GUILayout.Label(T("working"), inlineMuted, GUILayout.ExpandWidth(false));
+                        UpdateRing(mReleaseProgress, T("updates.neoumm_updating", "version", newRelease));
                     }
                     else if (Installer.Available)
                     {
                         IconLabel(Icon.Update, T("updates.neoumm_available", "version", newRelease), inlineAccent, GUILayout.ExpandWidth(false));
                         GUILayout.FlexibleSpace();
-                        if (IconButton(Icon.Install, T("update"), chip, GUILayout.ExpandWidth(false)))
+                        if (IconButton(mReleaseFailed ? Icon.Error : Icon.Install, T(mReleaseFailed ? "updates.retry" : "update"), mReleaseFailed ? inlineDanger : chip, GUILayout.ExpandWidth(false)))
                             UpdateNeoUMM();
                     }
                     else
@@ -532,22 +563,36 @@ namespace UnityModManagerNet
                     GUILayout.EndHorizontal();
                     GUILayout.Space(Scale(6));
                 }
-                if (mUpdates.Length == 0)
+                if (mUpdatesBusy || mUpdatesFailed || mUpdatesCurrentUntil > 0)
+                {
+                    GUILayout.BeginHorizontal();
+                    if (mUpdatesBusy)
+                        UpdateRing(mUpdateProgress, T(mUpdateProgress < 0 ? "working" : "update"));
+                    else if (mUpdatesFailed)
+                    {
+                        if (IconButton(Icon.Error, T("updates.retry"), inlineDanger, GUILayout.ExpandWidth(false)))
+                            CheckInstallerUpdates(mUpdatesInstall);
+                    }
+                    else
+                        IconLabel(Icon.Apply, T("updates.current"), inlineAccent, GUILayout.ExpandWidth(false));
+                    GUILayout.EndHorizontal();
+                    GUILayout.Space(Scale(6));
+                }
+                if (mUpdatesBusy || mUpdates.Length == 0)
                     return;
                 var waiting = Array.FindAll(mUpdates, u => !u.queued);
                 GUILayout.BeginHorizontal();
                 if (waiting.Length == 0)
                 {
-                    IconLabel(Icon.Update, Tn("updates.queued", mUpdates.Length), inlineAccent, GUILayout.ExpandWidth(false));
+                    IconLabel(Icon.Apply, Tn("updates.queued", mUpdates.Length), inlineAccent, GUILayout.ExpandWidth(false));
                 }
                 else
                 {
                     var names = string.Join(", ", Array.ConvertAll(waiting, u => $"{u.name} {u.to}"));
-                    IconLabel(Icon.Update, T("updates.list", "mods", names), inlineAccent, GUILayout.ExpandWidth(false));
+                    var failed = Array.Exists(waiting, u => !string.IsNullOrEmpty(u.error));
+                    IconLabel(failed ? Icon.Error : Icon.Update, T("updates.list", "mods", names), failed ? inlineDanger : inlineAccent, GUILayout.ExpandWidth(false));
                     GUILayout.FlexibleSpace();
-                    if (mUpdatesBusy)
-                        GUILayout.Label(T("working"), inlineMuted, GUILayout.ExpandWidth(false));
-                    else if (IconButton(Icon.Install, T("update_all"), chip, GUILayout.ExpandWidth(false)))
+                    if (IconButton(Icon.Install, T(failed ? "updates.retry" : "update_all"), chip, GUILayout.ExpandWidth(false)))
                         CheckInstallerUpdates(true);
                 }
                 GUILayout.EndHorizontal();
@@ -727,7 +772,7 @@ namespace UnityModManagerNet
                 }
                 var current = installed != null && branch == mod.branch && (string.IsNullOrEmpty(version) || string.Equals(installed, version, StringComparison.OrdinalIgnoreCase));
                 if (working)
-                    GUILayout.Label(T("working"), inlineMuted, GUILayout.ExpandWidth(false));
+                    UpdateRing(mInstallProgress.TryGetValue(slug, out var percent) ? percent : -1, T("working"));
                 else if (asked == "" || mod.queued)
                     IconLabel(Icon.Update, T("explore.next_start"), inlineAccent, GUILayout.ExpandWidth(false));
                 else if (!string.IsNullOrEmpty(asked))

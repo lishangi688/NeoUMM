@@ -184,6 +184,8 @@ namespace UnityModManagerNet
             private void Update()
             {
                 Installer.Poll();
+                if (mUpdatesCurrentUntil > 0 && Time.realtimeSinceStartup >= mUpdatesCurrentUntil)
+                    mUpdatesCurrentUntil = 0;
                 PollLogExport();
                 if (Opened)
                 {

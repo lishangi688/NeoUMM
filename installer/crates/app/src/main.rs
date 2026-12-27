@@ -15,7 +15,7 @@ use neoumm_core::game::{BootstrapPlan, ExistingSetup, GameInstall, GameModule, L
 use neoumm_core::journal::{Transaction, TxStatus};
 use neoumm_core::layout::{FoundMod, ModKind};
 use neoumm_core::modules::{IndexEntry, Module};
-use neoumm_core::ops::Outcome;
+use neoumm_core::ops::{InstallProgress, Outcome};
 use neoumm_core::provider::{Branch, Pick, ProviderConfig, RemoteMod};
 use neoumm_core::settings::Settings;
 use neoumm_core::{journal, layout, modules, ops, pending, provider, settings, state};
@@ -24,7 +24,7 @@ use rune_kit::ScrollBar as _;
 use rune_kit::{Badge, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Korean or English, by the language setting; the same switch the game module's migration text follows.
 use neoumm_core::{i18n, t, tn};
@@ -53,6 +53,22 @@ enum Wizard {
     Done,
 }
 
+enum Transfer {
+    Active(InstallProgress),
+    Complete(Instant, bool),
+    Failed(Pick),
+}
+
+#[derive(Clone, Copy, Default)]
+enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    Downloading(Option<u8>),
+    Current(Instant),
+    Failed,
+}
+
 /// What a background job hands back.
 enum Msg {
     Job(u64, Box<Msg>),
@@ -66,10 +82,13 @@ enum Msg {
     Running(bool),
     /// The game's queue changed outside the app (the in-game Explore, or the game applying it as it starts).
     Queue,
+    Progress(u64, String, InstallProgress),
+    Installed(u64, String, Pick, Result<(String, bool), String>),
     Done(Result<String, String>),
     Migrated(u64, Result<String, String>),
     /// The release check at the start: the version this installer was replaced with, if any.
     SelfUpdated(Result<Option<String>, String>),
+    ReleaseDownload(Option<u8>),
 }
 
 struct Scan {
@@ -116,11 +135,15 @@ struct App {
     remote_pages: Option<u64>,
     provider_tab: usize,
     updates: Vec<(String, String, String)>,
+    mod_check: UpdateStatus,
+    release_check: UpdateStatus,
+    transfers: std::collections::HashMap<String, Transfer>,
     confirm: Option<Confirm>,
     expanded: Option<String>,
     advanced: bool,
-    /// Explore: the branch picked for a mod (provider/slug) before installing it.
-    explore_branch: std::collections::HashMap<String, String>,
+    branches: std::collections::HashMap<String, Vec<Branch>>,
+    picked_branch: std::collections::HashMap<String, String>,
+    open_branch: Option<String>,
     installed_modules: Vec<Module>,
     available_modules: Vec<IndexEntry>,
     running: bool,
@@ -176,10 +199,15 @@ fn init() -> App {
         remote_pages: None,
         provider_tab: 0,
         updates: Vec::new(),
+        mod_check: UpdateStatus::Idle,
+        release_check: UpdateStatus::Idle,
+        transfers: Default::default(),
         confirm: None,
         expanded: None,
         advanced: false,
-        explore_branch: Default::default(),
+        branches: Default::default(),
+        picked_branch: Default::default(),
+        open_branch: None,
         installed_modules: Vec::new(),
         available_modules: Vec::new(),
         running: false,
@@ -292,8 +320,26 @@ impl App {
 
     /// Installs or updates a mod from a branch, which it then follows.
     fn install(&mut self, label: &str, provider: &str, slug: String, branch: Pick) {
+        let id = format!("{provider}/{slug}");
+        if matches!(self.transfers.get(&id), Some(Transfer::Active(_))) {
+            return;
+        }
+        let Some(g) = self.game() else { return };
         let Some(p) = self.providers().into_iter().find(|p| p.id == provider) else { return };
-        self.change(label, move |g| ops::install(g, &p, &slug, &branch).map(|v| v.into_iter().map(|(n, o)| format!("{n}: {}", outcome(o))).collect::<Vec<_>>().join(", ")));
+        self.picked_branch.remove(&id);
+        self.transfers.insert(id.clone(), Transfer::Active(InstallProgress::Downloading(None)));
+        let (seq, tx, wake) = (self.game_seq, self.tx.clone(), self.waker.clone());
+        self.job(label, move || {
+            let result = ops::install_with_progress(&g, &p, &slug, &branch, |progress| {
+                let _ = tx.send(Msg::Progress(seq, id.clone(), progress));
+                if let Some(w) = &wake { w(); }
+            }).map(|items| {
+                let queued = items.iter().any(|(_, o)| *o == Outcome::Pending);
+                let message = items.into_iter().map(|(n, o)| format!("{n}: {}", outcome(o))).collect::<Vec<_>>().join(", ");
+                (message, queued)
+            }).map_err(|e| format!("{e:#}"));
+            Msg::Installed(seq, id, branch, result)
+        });
     }
 
     /// The id of the game in use (before one is picked, the first known game's).
@@ -420,10 +466,24 @@ fn setup(s: &mut App, waker: Waker) {
         None => s.wizard = Some(Wizard::Detect),
     }
     s.job(t!("job.finding_games"), || Msg::Detected(neoumm_cli::detect()));
-    // A newer NeoUMM release replaces this installer; it runs from the next start, and then updates the games.
-    s.job(t!("job.checking_release"), || {
+    check_release(s);
+}
+
+fn check_release(s: &mut App) {
+    s.release_check = UpdateStatus::Checking;
+    let (tx, wake) = (s.tx.clone(), s.waker.clone());
+    s.job(t!("job.checking_release"), move || {
         neoumm_core::release::clean_old();
-        let r = neoumm_core::release::latest().and_then(|r| if r.newer_than(neoumm_cli::RUNTIME_VERSION) { r.install().map(|_| Some(r.version)) } else { Ok(None) });
+        let report = |percent| {
+            let _ = tx.send(Msg::ReleaseDownload(percent));
+            if let Some(w) = &wake { w(); }
+        };
+        let r = neoumm_core::release::latest().and_then(|r| {
+            if !r.newer_than(neoumm_cli::RUNTIME_VERSION) { return Ok(None); }
+            report(None);
+            r.install_with_progress(|p| report(Some(p)))?;
+            Ok(Some(r.version))
+        });
         Msg::SelfUpdated(r.map_err(|e| format!("{e:#}")))
     });
 }
@@ -436,7 +496,13 @@ fn notify(s: &mut App, tx: &mut Tx, message: String) {
 }
 
 fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let before = s.transfers.len();
+    s.transfers.retain(|_, state| !matches!(state, Transfer::Complete(until, _) if *until <= Instant::now()));
+    let mut changed = before != s.transfers.len();
+    if matches!(s.mod_check, UpdateStatus::Current(until) if Instant::now() >= until) {
+        s.mod_check = UpdateStatus::Idle;
+        changed = true;
+    }
     if s.notice_until.is_some_and(|until| std::time::Instant::now() >= until) {
         s.notice_until = None;
         if matches!(s.notice, Some((_, false))) {
@@ -542,15 +608,19 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
                     });
                 }
             }
+            Msg::ReleaseDownload(percent) => s.release_check = UpdateStatus::Downloading(percent),
             Msg::SelfUpdated(r) => {
+                s.release_check = UpdateStatus::Idle;
                 match r {
                     Ok(Some(v)) => {
                         s.notice_until = None;
                         s.notice = Some((t!("release.updated", version = v), false));
                     }
                     Ok(None) => {}
-                    // Offline, or no release yet: nothing to tell.
-                    Err(e) => eprintln!("release check: {e}"),
+                    Err(e) => {
+                        s.release_check = UpdateStatus::Failed;
+                        eprintln!("release check: {e}");
+                    }
                 }
             }
             Msg::Remote(seq, v, e, more, pages) => {
@@ -580,16 +650,45 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
                 if seq != s.scan_seq {
                     continue;
                 }
-                if !check.errors.is_empty() {
+                s.mod_check = if !check.errors.is_empty() {
                     s.notice = Some((check.errors.join("\n"), true));
-                } else if manual && check.updates.is_empty() {
-                    notify(s, tx, t!("updates.none").into());
-                }
+                    UpdateStatus::Failed
+                } else if check.updates.is_empty() {
+                    if manual { notify(s, tx, t!("updates.none").into()); }
+                    let duration = Duration::from_secs(2);
+                    tx.wake_after(duration);
+                    UpdateStatus::Current(Instant::now() + duration)
+                } else {
+                    UpdateStatus::Idle
+                };
                 s.updates = check.updates.into_iter().map(|(i, to)| (i.slug, i.version, to)).collect();
+                s.branches = check.branches.into_iter().map(|(i, _, branches)| (format!("{}/{}", i.provider, i.slug), branches)).collect();
             }
             Msg::Modules(m, a) => {
                 s.installed_modules = m;
                 s.available_modules = a;
+            }
+            Msg::Progress(seq, id, progress) => {
+                if seq == s.game_seq {
+                    s.transfers.insert(id, Transfer::Active(progress));
+                }
+            }
+            Msg::Installed(seq, id, branch, result) => {
+                if seq != s.game_seq { continue; }
+                let state = match result {
+                    Ok((message, queued)) => {
+                        notify(s, tx, message);
+                        let duration = Duration::from_millis(1500);
+                        tx.wake_after(duration);
+                        Transfer::Complete(Instant::now() + duration, queued)
+                    }
+                    Err(e) => {
+                        s.notice = Some((e, true));
+                        Transfer::Failed(branch)
+                    }
+                };
+                s.transfers.insert(id, state);
+                if let Some(g) = s.game() { s.rescan(g); }
             }
             Msg::Done(r) => {
                 match r {
@@ -794,6 +893,38 @@ fn rows(key: impl rune::IntoMemoKey, items: Vec<El>) -> El {
     c
 }
 
+fn update_ring(k: &Kit, percent: Option<u8>) -> El {
+    let color = theme::accent();
+    let ring = match percent {
+        Some(p) => rune_kit::ProgressCircle::new(p as f32 / 100.0).size(16.0).thickness(1.5)
+            .color(color).label(t!("job.downloading")).build(k),
+        None => rune_kit::Loader::new().size(16.0).color(color).build(k),
+    };
+    ring.child(rune::icon(&icons::UPDATE_ARROW, 16.0).color(color).absolute(0.0, 0.0))
+}
+
+fn transfer_status(s: &App, k: &Kit, provider: &str, slug: &str) -> Option<El> {
+    let id = format!("{provider}/{slug}");
+    let color = theme::accent();
+    let (icon, label) = match s.transfers.get(&id)? {
+        Transfer::Active(InstallProgress::Downloading(p)) =>
+            (update_ring(k, *p), p.map_or_else(|| t!("job.downloading").to_string(), |v| format!("{v}%"))),
+        Transfer::Active(InstallProgress::Installing) => (update_ring(k, None), t!("job.installing").to_string()),
+        Transfer::Complete(_, queued) => (
+            rune::icon(&icons::CHECK, 16.0).color(color),
+            if *queued { t!("install.queued") } else { t!("outcome.done") }.to_string(),
+        ),
+        Transfer::Failed(pick) => {
+            let (pid, slug, pick) = (provider.to_owned(), slug.to_owned(), pick.clone());
+            return Some(Button::new(t!("install.retry")).icon(&icons::ERROR).variant(ButtonVariant::Danger)
+                .on_press(move |s: &mut App| s.install(t!("job.installing"), &pid, slug.clone(), pick.clone()))
+                .build(k).key(format!("retry-{id}")));
+        }
+    };
+    Some(row().key(format!("progress-{id}")).center_y().gap(6.0).child(icon)
+        .child(text(label).font(k.ty.ui_medium).color(color)))
+}
+
 /// A text link in the accent colour with its icon ("Update 2.2.0").
 fn link(k: &Kit, glyph: &'static rune::Icon, s: impl Into<String>, f: impl Fn(&mut App) + 'static) -> El {
     row().gap(6.0).center_y().cursor(rune::Cursor::Pointer).on_press(f).child(rune::icon(glyph, 16.0).color(theme::accent())).child(text(s.into()).font(k.ty.ui_medium).color(theme::accent()))
@@ -821,17 +952,36 @@ fn copyable(k: &Kit, s: String) -> El {
 fn check_updates(s: &mut App, manual: bool) {
     let Some(scan) = &s.scan else { return };
     if !manual && scan.st.mods.is_empty() {
+        s.mod_check = UpdateStatus::Idle;
         s.updates.clear();
+        s.branches.clear();
         return;
     }
     let (g, mods, ps, seq) = (scan.game.clone(), scan.st.mods.clone(), s.providers(), s.scan_seq);
+    s.mod_check = UpdateStatus::Checking;
     s.job(t!("job.checking_updates"), move || Msg::Updates(seq, manual, ops::check_mods(&g, &ps, &mods)));
 }
 
-/// The branches of a mod that has more than one, `on` picked.
-fn branch_picker(k: &Kit, branches: &[Branch], on: &str, f: impl Fn(&mut App, String) + Clone + 'static) -> El {
-    let names: Vec<String> = branches.iter().map(|b| b.name.clone()).collect();
-    SegmentedControl::new(&names, names.iter().position(|n| n == on)).fit().label(t!("branch")).on_pick(move |s: &mut App, i: usize, _: &mut Tx| f(s, names[i].clone())).build(k)
+/// The trigger shows the installed version; the menu shows each branch's latest release.
+fn branch_picker(s: &App, k: &Kit, layers: &mut Vec<El>, key: String, id: String, branches: &[Branch], current: (&Branch, &str)) -> El {
+    let (on, version) = current;
+    let options = branches.iter().map(|b| {
+        let label = if b.version.is_empty() { b.name.clone() } else { format!("{}   {}", b.name, b.version) };
+        rune_kit::SelectOption::new(&b.name, label)
+    });
+    let open = s.open_branch.as_ref() == Some(&key);
+    rune_kit::Select::options(key.clone(), options).menu_width(224.0)
+        .label(t!("branch")).current(Some(&on.name)).current_label(Some(if version.is_empty() { &on.name } else { version }))
+        .control_size(ControlSize::Small).disabled(matches!(s.transfers.get(&id), Some(Transfer::Active(_))))
+        .open(open).on_toggle(move |s: &mut App| s.open_branch = (!open).then(|| key.clone()))
+        .on_close(|s: &mut App| s.open_branch = None)
+        .on_choose(move |s: &mut App, name, _| {
+            s.open_branch = None;
+            if matches!(s.transfers.get(&id), Some(Transfer::Failed(_))) {
+                s.transfers.remove(&id);
+            }
+            s.picked_branch.insert(id.clone(), name.to_owned());
+        }).build(k, layers)
 }
 
 fn footer(s: &App, k: &Kit) -> El {
@@ -892,16 +1042,16 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn page(s: &App, k: &Kit) -> El {
+    let mut layers = Vec::new();
     let body = match s.wizard {
         Some(w) => wizard(s, k, w),
-        None => shell(s, k),
+        None => shell(s, k, &mut layers),
     };
     let mut root = col().key("page").w_full().h_full().fill(k.c.page).child(body);
     // A zip or DLL dropped on the window installs, as "Install from file" does.
     if s.wizard.is_none() && s.scan.is_some() && s.confirm.is_none() {
         root = root.on_drop_files(|s: &mut App, files: &[std::path::PathBuf], _: &mut Tx| s.install_files(files.to_vec())).accepts_extensions(&["zip", "dll"]);
     }
-    let mut layers = Vec::new();
     if let Some(action) = &s.confirm {
         confirmation(s, k, action).build(k, &mut layers);
     }
@@ -943,7 +1093,31 @@ fn status_bar(s: &App, k: &Kit) -> El {
     r
 }
 
-fn shell(s: &App, k: &Kit) -> El {
+fn update_button(s: &App, k: &Kit) -> El {
+    use UpdateStatus::*;
+    let button = match (s.release_check, s.mod_check) {
+        (Downloading(p), _) => {
+            let label = p.map_or_else(|| t!("job.downloading").to_string(), |v| format!("NeoUMM {v}%"));
+            Button::new(label).leading(update_ring(k, p))
+        }
+        (Checking, _) | (_, Checking) => Button::new(t!("job.checking_updates")).leading(update_ring(k, None)),
+        (Failed, _) | (_, Failed) => Button::new(t!("install.retry")).leading(rune::icon(&icons::ERROR, 16.0).color(k.c.danger.fg)),
+        (_, Current(_)) => Button::new(t!("updates.check")).leading(rune::icon(&icons::CHECK, 16.0).color(theme::accent())),
+        _ if !s.updates.is_empty() => Button::new(tn!("updates.count", s.updates.len())).icon(&icons::UPDATE),
+        _ => Button::new(t!("updates.check")).icon(&icons::UPDATE),
+    };
+    button.variant(ButtonVariant::GhostMuted)
+        .disabled(s.scan.is_none() || !s.busy.is_empty())
+        .on_press(|s: &mut App| {
+            if matches!(s.release_check, Failed) {
+                check_release(s);
+                if !matches!(s.mod_check, Failed) { return; }
+            }
+            check_updates(s, true);
+        }).build(k).key("check-updates")
+}
+
+fn shell(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let tabs = [t!("tab.mods"), t!("tab.explore"), t!("tab.profiles"), t!("history.title"), t!("tab.settings")];
     let glyphs = [&icons::MODS, &icons::EXPLORE, &icons::PROFILES, &icons::HISTORY, &icons::SETTINGS];
     let screens = [Screen::Mods, Screen::Explore, Screen::Profiles, Screen::History, Screen::Settings];
@@ -988,6 +1162,7 @@ fn shell(s: &App, k: &Kit) -> El {
                 .child(text(*name).font(k.ty.ui_medium).color(c))
                 .on_press(move |s: &mut App| {
                     s.screen = screens[i];
+                    s.open_branch = None;
                     if s.screen == Screen::Explore && s.remote.is_empty() {
                         s.load_remote();
                     }
@@ -997,9 +1172,7 @@ fn shell(s: &App, k: &Kit) -> El {
                 }),
         );
     }
-    nav = nav.child(spacer()).child(Button::new(t!("updates.check")).icon(&icons::UPDATE).variant(ButtonVariant::GhostMuted)
-        .disabled(s.scan.is_none() || !s.busy.is_empty()).on_press(|s: &mut App| check_updates(s, true))
-        .build(k).key("check-updates"));
+    nav = nav.child(spacer()).child(update_button(s, k));
     let mut head = col().w_full().child(head).child(nav);
     if let Some(x) = &s.scan {
         let tools = match s.screen {
@@ -1013,8 +1186,8 @@ fn shell(s: &App, k: &Kit) -> El {
         }
     }
     let content = match s.screen {
-        Screen::Mods => mods_screen(s, k),
-        Screen::Explore => explore_screen(s, k),
+        Screen::Mods => mods_screen(s, k, layers),
+        Screen::Explore => explore_screen(s, k, layers),
         Screen::Profiles => profiles_screen(s, k),
         Screen::History => history_screen(s, k),
         Screen::Settings => settings_screen(s, k),
@@ -1081,7 +1254,7 @@ fn mods_toolbar(s: &App, x: &Scan, k: &Kit) -> El {
         )
 }
 
-fn mods_screen(s: &App, k: &Kit) -> El {
+fn mods_screen(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let Some(x) = &s.scan else { return muted(k, t!("job.reading_folder")) };
     let mut out = col().key("mods").w_full().gap(10.0);
 
@@ -1177,7 +1350,17 @@ fn mods_screen(s: &App, k: &Kit) -> El {
         let mut group = Vec::new();
         for m in list {
             let managed = x.st.slug_of_key(&m.key);
-            let version = managed.map(|i| i.version.clone()).unwrap_or(m.version.clone());
+            let version = managed.map_or(&m.version, |i| &i.version);
+            let (version, branch_action) = managed.and_then(|i| {
+                let id = format!("{}/{}", i.provider, i.slug);
+                let branches = s.branches.get(&id)?;
+                let current = i.branch_of(branches)?;
+                let action = s.picked_branch.get(&id)
+                    .filter(|name| **name != current.name && branches.iter().any(|b| b.name == **name))
+                    .map(|name| (format!("{} · {name}", t!("branch.switch")), Pick::Named(name.clone())));
+                let picker = branch_picker(s, k, layers, format!("branch-{}", m.key), id, branches, (current, version));
+                Some((picker, action))
+            }).unwrap_or_else(|| (muted(k, version.clone()).truncate(), None));
             let key = m.key.clone();
             let on = m.enabled;
             let mut r = row()
@@ -1193,14 +1376,19 @@ fn mods_screen(s: &App, k: &Kit) -> El {
                 // NeoUMM: a mod's name is bright when it is on, muted when off.
                 .child(row().grow(1.0).min_w(0.0).center_y().gap(8.0)
                     .child(text(m.name.clone()).font(k.ty.ui_medium).color(if on { theme::text_strong() } else { theme::text2() }).truncate().shrink().min_w(0.0))
-                    .child(muted(k, version).truncate()));
-            if let Some(i) = managed
-                && let Some((_, _, to)) = s.updates.iter().find(|u| u.0 == i.slug) {
-                let (slug, pid, pick) = (i.slug.clone(), i.provider.clone(), i.pick());
-                r = r.child(link(k, &icons::UPDATE, t!("mods.update_to", version = to), move |s: &mut App| {
-                    s.updates.retain(|u| u.0 != slug);
-                    s.install(t!("job.updating"), &pid, slug.clone(), pick.clone());
-                }));
+                    .child(version));
+            if let Some(i) = managed {
+                let action = branch_action.or_else(|| s.updates.iter().find(|u| u.0 == i.slug)
+                    .map(|(_, _, to)| (t!("mods.update_to", version = to), i.pick())));
+                if let Some(status) = transfer_status(s, k, &i.provider, &i.slug) {
+                    r = r.child(status);
+                } else if let Some((label, pick)) = action {
+                    let (slug, pid) = (i.slug.clone(), i.provider.clone());
+                    r = r.child(link(k, &icons::UPDATE, label, move |s: &mut App| {
+                        s.updates.retain(|u| u.0 != slug);
+                        s.install(t!("job.updating"), &pid, slug.clone(), pick.clone());
+                    }).key(format!("action-{}", m.key)));
+                }
             }
             if failed.contains(&m.id.to_lowercase()) || failed.contains(&m.name.to_lowercase()) {
                 r = r.child(tag(k, t!("mods.failed"), "danger"));
@@ -1253,7 +1441,7 @@ fn explore_toolbar(s: &App, k: &Kit) -> El {
             }).build(k))
 }
 
-fn explore_screen(s: &App, k: &Kit) -> El {
+fn explore_screen(s: &App, k: &Kit, layers: &mut Vec<El>) -> El {
     let ps = s.providers();
     let gv = s.scan.as_ref().map(|x| x.game.version.clone()).unwrap_or_default();
     let mut out = col().key("explore").w_full().gap(10.0);
@@ -1274,7 +1462,7 @@ fn explore_screen(s: &App, k: &Kit) -> El {
         let id = format!("{}/{}", m.provider, m.slug);
         let theirs = installed.and_then(|i| i.branch_of(&m.branches));
         let picked = s
-            .explore_branch
+            .picked_branch
             .get(&id)
             .and_then(|n| m.branches.iter().find(|b| &b.name == n))
             .or(theirs)
@@ -1286,17 +1474,27 @@ fn explore_screen(s: &App, k: &Kit) -> El {
             None => Pick::Default,
         };
         let version = picked.map_or(&m.version, |b| &b.version);
-        let action = match installed {
+        let action = transfer_status(s, k, &pid, &slug).unwrap_or_else(|| match installed {
             Some(_) if picked != theirs => Button::new(t!("branch.switch")).icon(&icons::UPDATE).variant(ButtonVariant::Submit),
             Some(i) if !m.has_update(picked, &i.version) => Button::new(t!("installed")).variant(ButtonVariant::Ghost).disabled(true),
             Some(_) => Button::new(t!("update")).icon(&icons::UPDATE).variant(ButtonVariant::Submit),
             None => Button::new(t!("install")).icon(&icons::INSTALL).variant(ButtonVariant::Contrast),
         }
         .on_press(move |s: &mut App| s.install(t!("job.installing"), &pid, slug.clone(), pick.clone()))
-        .build(k);
+        .build(k));
+        let version = if let Some(b) = picked.filter(|_| m.branches.len() > 1) {
+            let label = match installed {
+                Some(i) if picked == theirs => i.version.clone(),
+                Some(_) => format!("{} · {}", b.name, version),
+                None => version.clone(),
+            };
+            branch_picker(s, k, layers, format!("branch-{id}"), id.clone(), &m.branches, (theirs.unwrap_or(b), &label))
+        } else {
+            muted(k, version.clone()).truncate()
+        };
         let mut metadata = row().w_full().gap(8.0).center_y()
-            .child(text(m.name.clone()).font(k.ty.ui_medium).color(theme::text_strong()).truncate())
-            .child(muted(k, version.clone()).truncate());
+            .child(text(m.name.clone()).font(k.ty.ui_medium).color(theme::text_strong()).truncate().shrink().min_w(0.0))
+            .child(version);
         if !m.author.is_empty() {
             metadata = metadata.child(muted(k, format!("· {}", m.author)).truncate().grow(1.0));
         }
@@ -1318,10 +1516,7 @@ fn explore_screen(s: &App, k: &Kit) -> El {
             info = info.key(format!("details-{id}")).role("button").label(m.name.clone()).focusable(true).cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut App| s.mod_details = Some(index));
         }
-        let mut header = row().w_full().gap(8.0).center_y().child(info);
-        if let Some(b) = picked.filter(|_| m.branches.len() > 1) {
-            header = header.child(branch_picker(k, &m.branches, &b.name, move |s: &mut App, name| drop(s.explore_branch.insert(id.clone(), name))));
-        }
+        let header = row().w_full().gap(8.0).center_y().child(info);
         found.push(header.key(format!("remote-{}-{}", m.provider, m.slug)).py(12.0).px(12.0).hover(theme::control())
             .child(row().w(120.0).justify_end().child(action)));
     }
@@ -1832,9 +2027,14 @@ fn pick_game(s: &mut App, g: GameInstall) {
     s.settings.current = g.module.clone();
     // Another game's mods, updates and branches aren't this one's.
     s.game_seq += 1;
+    s.mod_check = UpdateStatus::Idle;
     s.remote_seq += 1;
     s.provider_tab = 0;
     (s.remote, s.updates, s.confirm, s.expanded) = Default::default();
+    s.branches.clear();
+    s.transfers.clear();
+    s.picked_branch.clear();
+    s.open_branch = None;
     s.save_settings();
     s.wizard = Some(Wizard::Preview);
     s.scan = None;
@@ -2036,6 +2236,10 @@ fn scene(s: &mut App, screen: Screen) {
     s.remote = (0..4).flat_map(|i| demo_remote().into_iter().map(move |mut m| { m.slug = format!("{}-{i}", m.slug); m })).collect();
     (s.remote_page, s.remote_more, s.remote_pages) = (6, true, Some(12));
     s.updates = vec![("quartz".into(), "2.1.1".into(), "2.2.0".into())];
+    let mut branches = s.remote[1].branches.clone();
+    branches[0].version = "2.2.0".into();
+    branches[1].version = "2.3.0-alpha".into();
+    s.branches.insert("modlist/quartz".into(), branches);
     s.installed_modules = modules::installed();
 }
 
@@ -2061,6 +2265,14 @@ const SCENES: &[SceneEntry] = &[
         s.wizard = Some(Wizard::Done);
     }),
     ("mods", |s| scene(s, Screen::Mods)),
+    ("progress", |s| {
+        scene(s, Screen::Mods);
+        s.release_check = UpdateStatus::Downloading(Some(42));
+        s.scan.as_mut().unwrap().report = None;
+        s.transfers.insert("modlist/quartz".into(), Transfer::Active(InstallProgress::Downloading(Some(65))));
+        s.transfers.insert("tuf/tufreplay".into(), Transfer::Active(InstallProgress::Installing));
+        s.transfers.insert("modlist/overlayer".into(), Transfer::Failed(Pick::Default));
+    }),
     ("library", |s| {
         scene(s, Screen::Mods);
         let x = s.scan.as_mut().unwrap();
@@ -2202,6 +2414,67 @@ mod tests {
     }
 
     #[test]
+    fn transfer_status_is_scoped_to_the_game_and_retry_keeps_the_branch() {
+        let mut s = init();
+        s.demo = true;
+        scene(&mut s, Screen::Mods);
+        let id = "modlist/quartz";
+        let mut tx = Tx::default();
+        s.tx.send(Msg::Progress(s.game_seq, id.into(), InstallProgress::Downloading(Some(65)))).unwrap();
+        s.tx.send(Msg::Progress(s.game_seq + 1, id.into(), InstallProgress::Installing)).unwrap();
+        poll(&mut s, 0.0, &mut tx);
+        assert!(matches!(s.transfers[id], Transfer::Active(InstallProgress::Downloading(Some(65)))));
+        s.tx.send(Msg::Installed(s.game_seq, id.into(), Pick::Named("alpha".into()), Err("offline".into()))).unwrap();
+        poll(&mut s, 0.0, &mut tx);
+        assert!(matches!(&s.transfers[id], Transfer::Failed(Pick::Named(n)) if n == "alpha"));
+        let mut rt = rune::Runtime::new(s, view, (960.0, 720.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.click("retry-modlist/quartz");
+        rt.frame(0.1);
+        assert!(rt.presented("progress-modlist/quartz").is_some());
+        rt.state.tx.send(Msg::Installed(rt.state.game_seq, id.into(), Pick::Default, Ok(("done".into(), true)))).unwrap();
+        poll(&mut rt.state, 0.0, &mut tx);
+        assert!(matches!(rt.state.transfers[id], Transfer::Complete(_, true)));
+        rt.state.transfers.insert(id.into(), Transfer::Complete(Instant::now(), true));
+        assert!(poll(&mut rt.state, 0.0, &mut tx));
+        assert!(rt.state.transfers.is_empty());
+    }
+
+    #[test]
+    fn branch_dropdown_waits_for_explicit_switch() {
+        let mut s = init();
+        s.demo = true;
+        scene(&mut s, Screen::Mods);
+        s.remote[1].slug = "quartz".into();
+        let mut rt = rune::Runtime::new(s, view, (760.0, 520.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.presented("branch-Mods/StutterFix-trigger").is_none());
+        rt.click("branch-Mods/Quartz-trigger");
+        rt.frame(0.1);
+        assert!(rt.state.open_branch.is_some());
+        for key in [rune::Key::End, rune::Key::Enter] {
+            rt.key(rune::KeyEvent { key, mods: Default::default() });
+            rt.frame(0.1);
+        }
+        assert!(rt.state.open_branch.is_none());
+        assert_eq!(rt.state.picked_branch["modlist/quartz"], "alpha");
+        assert!(rt.state.scan.as_ref().unwrap().st.mods[0].branch.is_empty());
+        rt.click("tab-1");
+        rt.frame(0.1);
+        assert!(rt.presented("branch-modlist/quartz-trigger").is_some());
+        rt.click("branch-modlist/quartz-trigger");
+        rt.frame(0.1);
+        assert!(rt.state.open_branch.is_some());
+        assert!(rt.state.mod_details.is_none());
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        rt.frame(0.1);
+        rt.click("tab-0");
+        rt.frame(0.1);
+        rt.click("action-Mods/Quartz");
+        assert!(rt.state.picked_branch.is_empty());
+    }
+
+    #[test]
     fn explore_badges_stay_clear_of_branch_picker() {
         let mut s = init();
         s.demo = true;
@@ -2249,6 +2522,26 @@ mod tests {
         rt.frame(0.0);
         let [_, y, _, height] = rt.presented("mod-description").unwrap().0;
         assert!(height > 0.0 && y >= 0.0 && y + height <= 800.0);
+    }
+
+    #[test]
+    fn release_progress_survives_a_mod_check_and_retry_targets_the_failed_job() {
+        let mut s = init();
+        s.demo = true;
+        scene(&mut s, Screen::Mods);
+        let mut tx = Tx::default();
+        s.tx.send(Msg::ReleaseDownload(Some(42))).unwrap();
+        s.tx.send(Msg::Updates(s.scan_seq, false, ops::ModCheck::default())).unwrap();
+        poll(&mut s, 0.0, &mut tx);
+        assert!(matches!(s.release_check, UpdateStatus::Downloading(Some(42))));
+        assert!(matches!(s.mod_check, UpdateStatus::Current(_)));
+        s.tx.send(Msg::SelfUpdated(Err("offline".into()))).unwrap();
+        poll(&mut s, 0.0, &mut tx);
+        let mut rt = rune::Runtime::new(s, view, (960.0, 720.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.click("check-updates");
+        assert!(matches!(rt.state.release_check, UpdateStatus::Checking));
+        assert!(matches!(rt.state.mod_check, UpdateStatus::Current(_)));
     }
 
     #[test]

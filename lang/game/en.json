@@ -14,6 +14,8 @@
   "explore.need_installer": "Open the NeoUMM installer once to find and install mods from here.",
   "loading": "Loading…",
   "working": "Working…",
+  "updates.retry": "Retry update",
+  "updates.current": "All mods are up to date",
   "installed": "Installed",
   "install": "Install",
   "update": "Update",

@@ -313,6 +313,15 @@ fn unity_description(markdown: &str) -> String {
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+    // Keep the game's JSON stdout intact. Older callers don't request progress.
+    let report = std::env::var_os("NEOUMM_PROGRESS").is_some();
+    let progress = |percent: i32| {
+        if report { eprintln!("NEOUMM_PROGRESS {percent}"); }
+    };
+    let mod_progress = |phase| progress(match phase {
+        ops::InstallProgress::Downloading(Some(p)) => p as i32,
+        _ => -1,
+    });
     let mut s = settings::load();
     let (m, gid) = (module(), pick(&cli, &s));
     match &cli.cmd {
@@ -470,7 +479,7 @@ pub fn run() -> Result<()> {
                 println!("NeoUMM {} is the newest", neoumm_games::RUNTIME_VERSION);
                 return Ok(());
             }
-            for p in r.install()? {
+            for p in r.install_with_progress(|p| progress(p as i32))? {
                 println!("updated {} to NeoUMM {}", p.display(), r.version);
             }
         }
@@ -585,7 +594,7 @@ pub fn run() -> Result<()> {
                 None if *beta || s.beta => Pick::Beta,
                 None => Pick::Default,
             };
-            for (name, o) in ops::install(&g, &p, slug, &pick)? {
+            for (name, o) in ops::install_with_progress(&g, &p, slug, &pick, mod_progress)? {
                 println!("{name}: {}", show(&o));
             }
         }
@@ -636,7 +645,7 @@ pub fn run() -> Result<()> {
                     let go = *all || slug.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&i.slug));
                     let result = go.then(|| {
                         let p = modules::providers(&s, &g.module).into_iter().find(|p| p.id == i.provider).context("provider gone")?;
-                        ops::install(&g, &p, &i.slug, &i.pick()).map(|_| ())
+                        ops::install_with_progress(&g, &p, &i.slug, &i.pick(), mod_progress).map(|_| ())
                     });
                     out.push(serde_json::json!({
                         "slug": i.slug, "name": i.name, "from": i.version,

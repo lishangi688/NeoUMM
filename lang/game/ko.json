@@ -14,6 +14,8 @@
   "explore.need_installer": "여기서 모드를 찾아 설치하려면 NeoUMM 설치기를 한 번 열어 주세요.",
   "loading": "불러오는 중…",
   "working": "처리 중…",
+  "updates.retry": "업데이트 다시 시도",
+  "updates.current": "모든 모드가 최신이에요",
   "installed": "설치됨",
   "install": "설치",
   "update": "업데이트",

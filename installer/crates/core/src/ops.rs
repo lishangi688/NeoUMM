@@ -52,9 +52,15 @@ fn transact(root: &Path, kind: &str, what: &str, f: impl FnOnce(&mut Tx, &mut St
 
 /// Downloads a mod, checks it, and unpacks it into `NeoUMM/staging/<id>`. Nothing in the game folder changes yet.
 pub fn stage(g: &GameInstall, cfg: &ProviderConfig, slug: &str, branch: &Pick) -> Result<(Installed, String, Vec<String>)> {
+    stage_with_progress(g, cfg, slug, branch, &mut |_| {})
+}
+
+fn stage_with_progress(g: &GameInstall, cfg: &ProviderConfig, slug: &str, branch: &Pick, progress: &mut dyn FnMut(InstallProgress)) -> Result<(Installed, String, Vec<String>)> {
+    progress(InstallProgress::Downloading(None));
     let want = Want { os: g.platform.provider_os(), game_version: &g.version, branch };
     let (m, d) = provider::resolve(cfg, slug, &want)?;
-    let (bytes, final_url) = provider::fetch(&d.url)?;
+    let (bytes, final_url) = provider::fetch_with_progress(&d.url, None, &mut |p| progress(InstallProgress::Downloading(Some(p))))?;
+    progress(InstallProgress::Installing);
     let sha256 = crate::hash::sha256_bytes(&bytes);
     if let Some(expected) = &d.sha256
         && !expected.eq_ignore_ascii_case(&sha256)
@@ -199,20 +205,30 @@ pub fn data_prefix(g: &GameInstall) -> String {
 /// Installs (or updates) a mod from a branch and, first, the dependencies it lists that aren't installed. The mod
 /// follows that branch from then on, so this is also how an installed mod changes branch.
 pub fn install(g: &GameInstall, cfg: &ProviderConfig, slug: &str, branch: &Pick) -> Result<Vec<(String, Outcome)>> {
+    install_with_progress(g, cfg, slug, branch, |_| {})
+}
+
+#[derive(Clone, Copy)]
+pub enum InstallProgress {
+    Downloading(Option<u8>),
+    Installing,
+}
+
+pub fn install_with_progress(g: &GameInstall, cfg: &ProviderConfig, slug: &str, branch: &Pick, mut progress: impl FnMut(InstallProgress)) -> Result<Vec<(String, Outcome)>> {
     let mut done = Vec::new();
-    install_rec(g, cfg, slug, branch, &mut Vec::new(), &mut done)?;
+    install_rec(g, cfg, slug, branch, &mut Vec::new(), &mut done, &mut progress)?;
     Ok(done)
 }
 
-fn install_rec(g: &GameInstall, cfg: &ProviderConfig, slug: &str, branch: &Pick, seen: &mut Vec<String>, done: &mut Vec<(String, Outcome)>) -> Result<()> {
+fn install_rec(g: &GameInstall, cfg: &ProviderConfig, slug: &str, branch: &Pick, seen: &mut Vec<String>, done: &mut Vec<(String, Outcome)>, progress: &mut dyn FnMut(InstallProgress)) -> Result<()> {
     if seen.iter().any(|s| s.eq_ignore_ascii_case(slug)) {
         return Ok(());
     }
     seen.push(slug.to_string());
-    let (record, staged, deps) = stage(g, cfg, slug, branch)?;
+    let (record, staged, deps) = stage_with_progress(g, cfg, slug, branch, progress)?;
     for dep in deps {
         if state::load(&g.root)?.find(&dep).is_none() {
-            install_rec(g, cfg, &dep, &Pick::Default, seen, done).with_context(|| format!("dependency {dep} of {slug}"))?;
+            install_rec(g, cfg, &dep, &Pick::Default, seen, done, progress).with_context(|| format!("dependency {dep} of {slug}"))?;
         }
     }
     let name = format!("{} {}", record.name, record.version);

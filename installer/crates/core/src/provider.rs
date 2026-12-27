@@ -186,10 +186,38 @@ fn agent() -> ureq::Agent {
 
 /// GETs a URL, following redirects only to HTTPS. Returns the body and the final URL.
 pub fn fetch(url: &str) -> Result<(Vec<u8>, String)> {
-    fetch_limited(&agent(), url, MAX_DOWNLOAD)
+    fetch_with_progress(url, None, &mut |_| {})
 }
 
-fn fetch_limited(client: &ureq::Agent, url: &str, limit: u64) -> Result<(Vec<u8>, String)> {
+pub(crate) fn fetch_with_progress(url: &str, size: Option<u64>, progress: &mut dyn FnMut(u8)) -> Result<(Vec<u8>, String)> {
+    fetch_limited(&agent(), url, MAX_DOWNLOAD, size, progress)
+}
+
+fn read_download(reader: impl Read, limit: u64, total: Option<u64>, progress: &mut dyn FnMut(u8)) -> std::io::Result<Vec<u8>> {
+    let mut reader = reader.take(limit + 1);
+    let mut body = Vec::new();
+    let mut buf = [0; 32 * 1024];
+    let mut last = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&buf[..n]);
+        if let Some(total) = total.filter(|&n| n > 0) {
+            let percent = (body.len() as u64 * 100 / total).min(100) as u8;
+            if percent != last {
+                progress(percent);
+                last = percent;
+            }
+        }
+    }
+}
+
+fn fetch_limited(client: &ureq::Agent, url: &str, limit: u64, size: Option<u64>, progress: &mut dyn FnMut(u8)) -> Result<(Vec<u8>, String)> {
     let mut url = url.to_string();
     for _ in 0..10 {
         if !url.starts_with("https://") {
@@ -205,8 +233,8 @@ fn fetch_limited(client: &ureq::Agent, url: &str, limit: u64) -> Result<(Vec<u8>
             url = resolve_redirect(&url, loc);
             continue;
         }
-        let mut body = Vec::new();
-        resp.into_reader().take(limit + 1).read_to_end(&mut body)?;
+        let total = resp.header("content-length").and_then(|v| v.parse().ok()).or(size);
+        let body = read_download(resp.into_reader(), limit, total, progress)?;
         if body.len() as u64 > limit {
             bail!("{url}: download exceeds {limit} bytes");
         }
@@ -256,7 +284,7 @@ pub fn load_logos(urls: &[String], ready: impl Fn(usize, &std::path::Path) + Syn
 fn logo_path(client: &ureq::Agent, url: &str) -> Result<std::path::PathBuf> {
     let path = cache_path(url).ok_or_else(|| anyhow!("no cache directory"))?.with_extension("rounded.png");
     if !path.is_file() {
-        let (bytes, _) = fetch_limited(client, url, 4 << 20)?;
+        let (bytes, _) = fetch_limited(client, url, 4 << 20, None, &mut |_| {})?;
         let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(4096);
@@ -753,6 +781,16 @@ mod tests {
     #[test]
     fn refuses_plain_http() {
         assert!(fetch("http://example.com/x.zip").unwrap_err().to_string().contains("non-HTTPS"));
+    }
+
+    #[test]
+    fn download_reports_received_bytes_only_for_known_lengths() {
+        let data = vec![42; 65536];
+        let mut events = Vec::new();
+        assert_eq!(read_download(&data[..], 65536, Some(65536), &mut |p| events.push(p)).unwrap(), data);
+        assert_eq!(events, [50, 100]);
+        let limited = read_download(&data[..], 10, None, &mut |_| panic!("unknown length")).unwrap();
+        assert_eq!(limited.len(), 11);
     }
 
     #[test]

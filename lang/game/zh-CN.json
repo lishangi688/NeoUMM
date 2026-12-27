@@ -14,6 +14,8 @@
   "explore.need_installer": "请先打开一次 NeoUMM 安装器，即可在此查找并安装模组。",
   "loading": "加载中…",
   "working": "处理中…",
+  "updates.retry": "重试更新",
+  "updates.current": "所有模组均为最新",
   "installed": "已安装",
   "install": "安装",
   "update": "更新",

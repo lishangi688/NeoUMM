@@ -146,6 +146,38 @@ namespace UnityModManagerNet
                 return clicked;
             }
 
+            // 101 progress positions and 30 spinner frames, cleared with the theme textures on rescale.
+            static readonly Dictionary<int, Texture2D> updateRings = new Dictionary<int, Texture2D>();
+
+            static void UpdateRing(int percent, string label)
+            {
+                var size = IconSize(inlineAccent);
+                var rect = GUILayoutUtility.GetRect(size, inlineAccent.fixedHeight, inlineAccent, GUILayout.ExpandWidth(false));
+                if (Event.current.type == EventType.Repaint)
+                {
+                    var frame = percent >= 0 ? percent : -1 - (int)(Time.realtimeSinceStartup * 30) % 30;
+                    if (!updateRings.TryGetValue(frame, out var texture))
+                    {
+                        var start = frame < 0 ? (-frame - 1) / 30f : 0f;
+                        var fraction = frame < 0 ? 1f / 3 : frame / 100f;
+                        var u = size / 24f;
+                        texture = Paint(size, size, (x, y) =>
+                        {
+                            x -= size / 2f;
+                            y -= size / 2f;
+                            var angle = (float)(System.Math.Atan2(x, -y) / (2 * System.Math.PI));
+                            var ring = Cover(Mathf.Abs(Distance(x, y, 0, 0) - 10 * u) - u);
+                            var arrow = Mathf.Min(Segment(x, y, 0, -4 * u, 0, 4 * u), Segment(Mathf.Abs(x), y, 0, -4 * u, 4 * u, 0));
+                            var intensity = (angle - start + 2) % 1 < fraction ? 1f : 0.22f;
+                            return Fill(cAccent, Mathf.Max(Cover(arrow - u), ring * intensity));
+                        });
+                        updateRings[frame] = texture;
+                    }
+                    GUI.Label(new Rect(rect.x, rect.center.y - size / 2f, size, size), new GUIContent("", texture, ""), GUIStyle.none);
+                }
+                GUILayout.Label(percent < 0 ? label : $"{label} {percent}%", inlineAccent, GUILayout.ExpandWidth(false));
+            }
+
             static void IconLabel(string icon, string text, GUIStyle style, params GUILayoutOption[] options)
             {
                 if (iconFont == null)

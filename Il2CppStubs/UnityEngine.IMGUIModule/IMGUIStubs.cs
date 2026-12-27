@@ -339,6 +339,7 @@ namespace UnityEngine
         public static GUILayoutOption Width(float width) => throw null;
         public static GUILayoutOption Height(float height) => throw null;
         public static GUILayoutOption MinWidth(float minWidth) => throw null;
+        public static GUILayoutOption MinHeight(float minHeight) => throw null;
         public static GUILayoutOption ExpandWidth(bool expand) => throw null;
         public static GUILayoutOption ExpandHeight(bool expand) => throw null;
 

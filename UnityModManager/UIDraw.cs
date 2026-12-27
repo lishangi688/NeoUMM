@@ -1807,7 +1807,9 @@ namespace UnityModManagerNet
                         if (a.Vertical)
                             GUILayout.BeginHorizontal();
                         var fnum = (float)num;
-                        var result = GUILayout.HorizontalSlider(fnum, (float)a.Min, (float)a.Max, options.ToArray());
+                        var result = linuxSlider
+                            ? HorizontalSlider(GUILayoutUtility.GetRect(GUIContent.none, GUI.skin.horizontalSlider, options.ToArray()), fnum, (float)a.Min, (float)a.Max)
+                            : GUILayout.HorizontalSlider(fnum, (float)a.Min, (float)a.Max, options.ToArray());
                         if (!a.Vertical)
                             GUILayout.Space(Scale(5));
                         GUILayout.Label(result.ToString(), GUILayout.ExpandWidth(false), GUILayout.Height(Scale((int)drawHeight)));

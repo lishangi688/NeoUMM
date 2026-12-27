@@ -1493,7 +1493,67 @@ namespace UnityModManagerNet
                 if (min >= max)
                     return min;
                 var h = GUI.skin.horizontalSlider.fixedHeight;
-                return GUI.HorizontalSlider(new Rect(r.x, r.y + (r.height - h) / 2, r.width, h), value, min, max);
+                return HorizontalSlider(new Rect(r.x, r.y + (r.height - h) / 2, r.width, h), value, min, max);
+            }
+
+            static readonly bool linuxSlider = IsLinuxPlatform();
+            static float sliderGrabOffset;
+
+            internal static float SliderDragValue(float x, float offset, float travel, float start, float end)
+            {
+                var fraction = Math.Max(0f, Math.Min(1f, (x - offset) / travel));
+                return start + fraction * (end - start);
+            }
+
+            static float HorizontalSlider(Rect rect, float value, float start, float end)
+            {
+                if (!linuxSlider)
+                    return GUI.HorizontalSlider(rect, value, start, end);
+
+                var id = GUIUtility.GetControlID("NeoUMMSlider".GetHashCode(), FocusType.Passive, rect);
+                var e = Event.current;
+                var thumb = GUI.skin.horizontalSliderThumb;
+                var travel = rect.width - thumb.fixedWidth;
+                var fraction = start == end ? 0f : Mathf.Clamp01((value - start) / (end - start));
+                var handle = new Rect(rect.x + fraction * travel, rect.center.y - thumb.fixedHeight / 2, thumb.fixedWidth, thumb.fixedHeight);
+                var x = e.mousePosition.x - rect.x;
+                switch (e.GetTypeForControl(id))
+                {
+                    case EventType.MouseDown:
+                        if (!GUI.enabled || e.button != 0 || travel <= 0 || start == end || !rect.Contains(e.mousePosition))
+                            return value;
+                        GUIUtility.hotControl = id;
+                        var grabbed = handle.Contains(e.mousePosition);
+                        sliderGrabOffset = grabbed ? e.mousePosition.x - handle.x : thumb.fixedWidth / 2;
+                        e.Use();
+                        if (grabbed)
+                            return value;
+                        break;
+                    case EventType.MouseMove:
+                    case EventType.MouseDrag:
+                        if (GUIUtility.hotControl != id || travel <= 0)
+                            return value;
+                        e.Use();
+                        break;
+                    case EventType.MouseUp:
+                        if (GUIUtility.hotControl == id && e.button == 0)
+                        {
+                            GUIUtility.hotControl = 0;
+                            e.Use();
+                        }
+                        return value;
+                    case EventType.Repaint:
+                        var active = GUIUtility.hotControl == id;
+                        GUI.skin.horizontalSlider.Draw(rect, GUIContent.none, rect.Contains(e.mousePosition), active, false, false);
+                        thumb.Draw(handle, GUIContent.none, handle.Contains(e.mousePosition), active, false, false);
+                        return value;
+                    default:
+                        return value;
+                }
+                var next = SliderDragValue(x, sliderGrabOffset, travel, start, end);
+                if (next != value)
+                    GUI.changed = true;
+                return next;
             }
 
             private void ShowFontPicker()

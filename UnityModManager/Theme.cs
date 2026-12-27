@@ -38,7 +38,7 @@ namespace UnityModManagerNet
 
             static GUIStyle title, versionLabel, tab, divider, hint, detail, muted, inlineMuted, inlineWarn, inlineDanger, inlineAccent,
                 modName, modNameOff, link, chip, primary, option, search, placeholder, toggleSwitch, row, panel, logLine, logError,
-                section, settingLabel, settingHint, valueLabel, sliderRow, dropdownList, chipPrimary, segments, segment, page, fit, badge, tagDanger, resizeOutline;
+                section, settingLabel, melonSettingLabel, settingHint, valueLabel, sliderRow, dropdownList, chipPrimary, segments, segment, page, fit, badge, tagDanger, resizeOutline;
 
             static Color32 Rgb(int rgb) => new Color32 { r = (byte)(rgb >> 16), g = (byte)(rgb >> 8), b = (byte)rgb, a = 255 };
             static string Html(Color32 c) => $"#{c.r:X2}{c.g:X2}{c.b:X2}";
@@ -121,14 +121,8 @@ namespace UnityModManagerNet
                 s.textField.padding = Pad(8, 8, 0, 0);
                 s.textField.alignment = TextAnchor.MiddleLeft;
                 s.textField.wordWrap = false;
-                // A text field types only the characters its font reports having (Font.HasCharacter), and a font loaded
-                // from a file reports none: fields take a dynamic OS font (or Unity's default), labels keep the loaded one.
-                if (regularFont != null && !regularFont.dynamic)
-                {
-                    var fallback = fieldFont != null ? fieldFont : mSkin.font;
-                    if (fallback != null)
-                        s.textField.font = s.textArea.font = fallback;
-                }
+                if (fieldFont != null)
+                    s.textField.font = s.textArea.font = fieldFont;
                 s.settings.cursorColor = cTextStrong;
                 s.settings.selectionColor = new Color(cAccent.r / 255f, cAccent.g / 255f, cAccent.b / 255f, 0.35f);
 
@@ -385,6 +379,9 @@ namespace UnityModManagerNet
                 settingLabel.alignment = TextAnchor.MiddleLeft;
                 settingLabel.wordWrap = false;
                 settingLabel.margin = Pad(0, 12, 3, 3);
+                melonSettingLabel = CopyStyle(settingLabel);
+                melonSettingLabel.fixedHeight = 0;
+                melonSettingLabel.wordWrap = true;
                 settingHint = CopyStyle(detail);
                 settingHint.alignment = TextAnchor.MiddleLeft;
                 settingHint.margin = Pad(0, 0, 3, 3);
@@ -434,11 +431,20 @@ namespace UnityModManagerNet
                 var files = name.Length == 0 && CurrentLanguage == "zh-CN"
                     ? new[] { "NotoSansSC-Regular.otf", "NotoSansSC-Medium.otf" }
                     : new[] { "Pretendard-Regular.otf", "Pretendard-SemiBold.otf" };
-                var key = name.Length > 0 ? name : files[0];
+                var zhCn = CurrentLanguage == "zh-CN";
+                var key = name + ":" + files[0] + ":" + zhCn;
                 if (regularFont != null && key == loadedFont)
                     return;
                 loadedFont = key;
-                fieldFont = null;
+                LoadLabelFonts(name, files);
+                // IMGUI filters typed characters through Font.HasCharacter, including composing Hangul.
+                fieldFont = SupportsFieldText(regularFont, zhCn) ? regularFont : LoadFieldFont(zhCn);
+                if (fieldFont == null)
+                    fieldFont = regularFont != null && regularFont.dynamic ? regularFont : mSkin.font;
+            }
+
+            private void LoadLabelFonts(string name, string[] files)
+            {
                 if (name.Length > 0)
                 {
                     try
@@ -481,8 +487,6 @@ namespace UnityModManagerNet
                         if (strongFont != null)
                             strongFont.hideFlags = HideFlags.HideAndDontSave;
                         strongStyle = FontStyle.Normal;
-                        if (regularFont != null && !regularFont.dynamic)
-                            fieldFont = LoadFieldFont(CurrentLanguage == "zh-CN");
                         return;
                     }
                     catch (Exception e)
@@ -503,17 +507,17 @@ namespace UnityModManagerNet
                 {
                     return zhCn
                         ? new[] { "PingFang SC", "Apple SD Gothic Neo", "Helvetica Neue", "Arial" }
-                        : new[] { "Apple SD Gothic Neo", "PingFang SC", "Helvetica Neue", "Arial" };
+                        : new[] { "Pretendard", "Apple SD Gothic Neo", "PingFang SC", "Helvetica Neue", "Arial" };
                 }
                 if (isLinux)
                 {
                     return zhCn
                         ? new[] { "Noto Sans CJK SC", "Noto Sans CJK KR", "Noto Sans", "Liberation Sans", "DejaVu Sans" }
-                        : new[] { "Noto Sans CJK KR", "NanumGothic", "Noto Sans CJK SC", "Noto Sans", "Liberation Sans", "DejaVu Sans" };
+                        : new[] { "Pretendard", "Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "UnDotum", "Noto Sans CJK SC", "Noto Sans", "Liberation Sans", "DejaVu Sans" };
                 }
                 return zhCn
                     ? new[] { "Microsoft YaHei", "微软雅黑", "Malgun Gothic", "맑은 고딕", "Segoe UI", "Arial" }
-                    : new[] { "Malgun Gothic", "맑은 고딕", "Microsoft YaHei", "微软雅黑", "Segoe UI", "Arial" };
+                    : new[] { "Pretendard", "Malgun Gothic", "맑은 고딕", "Microsoft YaHei", "微软雅黑", "Segoe UI", "Arial" };
             }
 
             static bool textCoreChecked;
@@ -592,14 +596,32 @@ namespace UnityModManagerNet
                 return false;
             }
 
+            private static bool SupportsFieldText(Font font, bool zhCn) =>
+                font != null && HasCharacter(font, 'a') &&
+                (zhCn ? HasCharacter(font, '中') : HasCharacter(font, '한') && HasCharacter(font, 'ㅎ'));
+
             private Font LoadFieldFont(bool zhCn)
             {
                 var names = FieldFontCandidates(zhCn, IsMacPlatform(), IsLinuxPlatform());
                 try
                 {
-                    var font = CreateDynamicFont(names, Scale(globalFontSize));
+                    var size = Scale(globalFontSize);
+                    foreach (var name in names)
+                    {
+                        var family = new[] { name };
+                        var candidate = CreateDynamicFont(family, size);
+                        if (candidate != null && candidate.dynamic && SupportsFieldText(candidate, zhCn) && BindTextCoreFontName(candidate, family))
+                        {
+                            candidate.hideFlags = HideFlags.HideAndDontSave;
+                            return candidate;
+                        }
+                        if (candidate != null)
+                            Destroy(candidate);
+                    }
+                    var font = CreateDynamicFont(names, size);
                     if (font != null)
                     {
+                        // Keep Latin input usable on systems with no CJK font installed.
                         if (font.dynamic && HasCharacter(font, 'a') && BindTextCoreFontName(font, names))
                         {
                             font.hideFlags = HideFlags.HideAndDontSave;

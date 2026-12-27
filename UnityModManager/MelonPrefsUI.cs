@@ -670,7 +670,7 @@ namespace UnityModManagerNet
                     var valueType = Nullable.GetUnderlyingType(entry.ValueType) ?? entry.ValueType;
 
                     GUILayout.BeginHorizontal();
-                    GUILayout.Label(entry.DisplayName, settingLabel);
+                    GUILayout.Label(entry.DisplayName, melonSettingLabel, GUILayout.MinHeight(settingLabel.fixedHeight));
 
                     if (valueType == typeof(bool))
                     {
@@ -769,12 +769,7 @@ namespace UnityModManagerNet
                     GUILayout.EndHorizontal();
 
                     if (!string.IsNullOrEmpty(entry.Description))
-                    {
-                        GUILayout.BeginHorizontal();
-                        GUILayout.Space(settingLabel.fixedWidth + settingLabel.margin.right);
-                        GUILayout.Label(entry.Description, muted);
-                        GUILayout.EndHorizontal();
-                    }
+                        GUILayout.Label(entry.Description, detail);
                 }
 
                 static void DrawKeyCode(Api api, EntryView entry, KeyCode current)

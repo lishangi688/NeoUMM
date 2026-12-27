@@ -487,7 +487,7 @@ namespace Il2CppRuntime.Tests
         }
 
         [Fact]
-        public void FieldFontCandidates_StartsWithPlatformCjkFont()
+        public void FieldFontCandidates_PrefersPretendardWithPlatformFallbackExceptForChinese()
         {
             var uiType = UmmType("UnityModManagerNet.UnityModManager+UI");
             var candidates = uiType.GetMethod("FieldFontCandidates", BindingFlags.NonPublic | BindingFlags.Static);
@@ -500,12 +500,30 @@ namespace Il2CppRuntime.Tests
             var linuxDefault = (string[])candidates.Invoke(null, new object[] { false, false, true });
             var linuxZh = (string[])candidates.Invoke(null, new object[] { true, false, true });
 
-            Assert.Equal("Malgun Gothic", winDefault[0]);
+            Assert.Equal("Pretendard", winDefault[0]);
+            Assert.Equal("Malgun Gothic", winDefault[1]);
             Assert.Equal("Microsoft YaHei", winZh[0]);
-            Assert.Equal("Apple SD Gothic Neo", macDefault[0]);
+            Assert.Equal("Pretendard", macDefault[0]);
+            Assert.Equal("Apple SD Gothic Neo", macDefault[1]);
             Assert.Equal("PingFang SC", macZh[0]);
-            Assert.Equal("Noto Sans CJK KR", linuxDefault[0]);
+            Assert.Equal("Pretendard", linuxDefault[0]);
+            Assert.Equal("Noto Sans CJK KR", linuxDefault[1]);
+            Assert.Contains("Noto Sans KR", linuxDefault);
+            Assert.Contains("UnDotum", linuxDefault);
             Assert.Equal("Noto Sans CJK SC", linuxZh[0]);
+        }
+
+        [Theory]
+        [InlineData(51, 1, 50)]
+        [InlineData(65, 15, 50)]
+        [InlineData(75, 15, 60)]
+        [InlineData(-10, 1, 0)]
+        [InlineData(130, 15, 100)]
+        public void SliderDrag_PreservesGrabPointAndClamps(float x, float offset, float expected)
+        {
+            var ui = UmmType("UnityModManagerNet.UnityModManager+UI");
+            var drag = ui.GetMethod("SliderDragValue", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.Equal(expected, (float)drag.Invoke(null, new object[] { x, offset, 100f, 0f, 100f }), 4);
         }
 
         private sealed class SampleReflectivePrefs

@@ -688,7 +688,7 @@ namespace UnityModManagerNet
                     GUILayout.BeginHorizontal(segments, GUILayout.ExpandWidth(false));
                     if (GUILayout.Toggle(!mFailedOnly, Tn("mods.count", total), segment, GUILayout.ExpandWidth(false)))
                         failedOnly = false;
-                    if (IconToggle(mFailedOnly, Icon.Error, T("mods.failed_count", "count", failed), segment, GUILayout.ExpandWidth(false)))
+                    if (IconToggle(failedOnly, Icon.Error, T("mods.failed_count", "count", failed), segment, GUILayout.ExpandWidth(false)))
                         failedOnly = true;
                     GUILayout.EndHorizontal();
                 }

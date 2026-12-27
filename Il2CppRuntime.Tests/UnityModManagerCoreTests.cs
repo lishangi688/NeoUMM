@@ -655,6 +655,35 @@ namespace Il2CppRuntime.Tests
         }
 
         [Fact]
+        public void ExploreBranch_UsesInstalledVersionUntilSwitchAndDropsStalePicks()
+        {
+            var type = UmmType("UnityModManagerNet.UnityModManager+UI+FoundMod");
+            var parse = UmmType("TinyJson.JSONParser").GetMethod("FromJson").MakeGenericMethod(type);
+            var mod = parse.Invoke(null, new object[] { """
+                {"branch":"main","version":"2.2","installed":"2.1","branches":[
+                    {"name":"main","default":true},{"name":"alpha","version":"2.3-alpha"},{"name":"nightly"}]}
+                """ });
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            void Pick(string name) => type.GetMethod("SelectBranch", flags).Invoke(mod, new object[] { name });
+            string Get(string field) => (string)type.GetField(field, flags).GetValue(mod);
+
+            Pick(null);
+            Assert.Equal("2.1", Get("PickerLabel"));
+            Assert.Equal("2.2", Get("TargetVersion"));
+            Pick("alpha");
+            Assert.Equal("alpha · 2.3-alpha", Get("PickerLabel"));
+            Assert.Equal("alpha", Get("Picked"));
+            Pick("nightly");
+            Assert.Equal("nightly", Get("PickerLabel"));
+            Pick("removed");
+            Assert.Equal("main", Get("Picked"));
+            type.GetField("installed").SetValue(mod, "");
+            type.GetField("branch").SetValue(mod, "alpha");
+            Pick(null);
+            Assert.Equal("2.3-alpha", Get("PickerLabel"));
+        }
+
+        [Fact]
         public void TryParseGitHubRelease_DetectsNewerVersionOnly()
         {
             var uiType = UmmType("UnityModManagerNet.UnityModManager+UI");

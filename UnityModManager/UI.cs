@@ -211,7 +211,9 @@ namespace UnityModManagerNet
 
                 if (mOpened && Param.EscapeHotkey.Up())
                 {
-                    if (mDetailsWindow?.Opened == true)
+                    if (mBranchMod != null)
+                        mBranchMod = null;
+                    else if (mDetailsWindow?.Opened == true)
                         mDetailsWindow.Close();
                     else
                         ToggleWindow();
@@ -355,6 +357,13 @@ namespace UnityModManagerNet
 
                 if (mOpened)
                 {
+                    if (mBranchMod != null)
+                    {
+                        var e = Event.current;
+                        if (tabs[tabId] != "Explore" || !mBranchList.Contains(e.mousePosition) &&
+                            (e.type == EventType.ScrollWheel || e.type == EventType.MouseDown && !mBranchMod.BranchButton.Contains(e.mousePosition)))
+                            mBranchMod = null;
+                    }
                     if (mScreenWidth != Screen.width || mScreenHeight != Screen.height)
                     {
                         mScreenWidth = Screen.width;
@@ -386,6 +395,8 @@ namespace UnityModManagerNet
                         DrawLanguageList();
                     if (mLogModListOpen)
                         DrawLogModList();
+                    if (mBranchMod != null)
+                        DrawBranchList();
                     GUI.backgroundColor = backgroundColor;
                     GUI.color = color;
                 }
@@ -1565,6 +1576,7 @@ namespace UnityModManagerNet
 
                 if (!open)
                 {
+                    mBranchMod = null;
                     mDetailsWindow?.Close();
                     var i = ShowModSettings;
                     ShowModSettings = -1;

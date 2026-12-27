@@ -188,6 +188,7 @@ namespace UnityModManagerNet
             {
                 public string name, version;
                 public bool @default;
+                internal string Label => string.IsNullOrEmpty(version) ? name : $"{name}   {version}";
             }
 
             class FoundMod
@@ -199,6 +200,28 @@ namespace UnityModManagerNet
                 internal string Description => rich_description ?? (string.IsNullOrEmpty(description) ? summary : description)?.Replace('<', '＜');
                 public bool compatible, queued;
                 public List<FoundBranch> branches;
+
+                internal Rect BranchButton;
+                internal string BranchKey => provider + "/" + slug;
+                internal string Picked, TargetVersion, PickerLabel;
+
+                // A refresh may remove a branch. Fall back to the CLI's choice (including its beta preference).
+                internal void SelectBranch(string pick)
+                {
+                    var selected = branches?.Find(b => b.name == pick) ?? branches?.Find(b => b.name == branch)
+                        ?? branches?.Find(b => b.@default);
+                    Picked = selected?.name ?? branch;
+                    TargetVersion = selected?.version;
+                    if (string.IsNullOrEmpty(TargetVersion) && (selected == null || selected.@default))
+                        TargetVersion = version;
+                    PickerLabel = string.IsNullOrEmpty(TargetVersion) ? Picked : TargetVersion;
+                    if (string.IsNullOrEmpty(installed))
+                        return;
+                    if (Picked == branch)
+                        PickerLabel = installed;
+                    else if (!string.IsNullOrEmpty(TargetVersion))
+                        PickerLabel = $"{Picked} · {TargetVersion}";
+                }
             }
 
             class FoundLogo
@@ -278,6 +301,7 @@ namespace UnityModManagerNet
 
             void ClearExplore()
             {
+                mBranchMod = null;
                 foreach (var mod in mExplore ?? noMods)
                     if (mod.texture != null)
                         Destroy(mod.texture);
@@ -309,8 +333,14 @@ namespace UnityModManagerNet
             // Installs asked for in this run: slug to null (working), "" (queued) or the error.
             readonly Dictionary<string, string> mInstalls = new Dictionary<string, string>();
             readonly Dictionary<string, int> mInstallProgress = new Dictionary<string, int>();
-            // The branch picked for a mod in this run: slug to its name.
+            // Different providers can publish the same slug with different branches.
             readonly Dictionary<string, string> mBranches = new Dictionary<string, string>();
+            FoundMod mBranchMod;
+            Rect mBranchList;
+            Vector2 mBranchScroll;
+            bool mBranchScrollable;
+            readonly int mBranchListId = GetNextWindowId();
+            GUI.WindowFunction mBranchListDelegate;
 
             // Updates the installer knows of (mods it installed), and whether a check or an install of them runs.
             FoundUpdate[] mUpdates = new FoundUpdate[0];
@@ -355,6 +385,7 @@ namespace UnityModManagerNet
 
             void Explore(int page)
             {
+                mBranchMod = null;
                 mExploreBusy = true;
                 mExploreError = null;
                 var request = ++mExploreRequest;
@@ -376,6 +407,11 @@ namespace UnityModManagerNet
                     }
                     ClearExplore();
                     mExplore = found.mods.ToArray();
+                    foreach (var mod in mExplore)
+                    {
+                        mBranches.TryGetValue(mod.BranchKey, out var pick);
+                        mod.SelectBranch(pick);
+                    }
                     LoadExploreLogos();
                     mExplorePage = page;
                     mExplorePages = found.pages;
@@ -688,20 +724,63 @@ namespace UnityModManagerNet
                 }
             }
 
-            // A mod on a provider, laid out as the installer's Explore: name, version, author and tags over the summary,
-            // the branches and the install button at the right.
+            // A separate window takes clicks over the details rows and escapes the results scroll view.
+            void DrawBranchList()
+            {
+                var b = mBranchMod.BranchButton;
+                var gap = Scale(4);
+                var width = Mathf.Min(Screen.width, Mathf.Max(b.width, Scale(224)));
+                var rowHeight = Scale(32) + option.margin.top;
+                var padding = dropdownList.padding.vertical;
+                var count = mBranchMod.branches.Count;
+                var height = Mathf.Min(padding + Mathf.Min(count, 8) * rowHeight, Mathf.Max(b.y, Screen.height - b.yMax) - gap);
+                mBranchScrollable = padding + count * rowHeight > height;
+                var y = b.yMax + gap;
+                if (y + height > Screen.height)
+                    y = Mathf.Max(0, b.y - gap - height);
+                mBranchListDelegate ??= WrapWindow(id =>
+                {
+                    var mod = mBranchMod;
+                    if (mBranchScrollable)
+                        mBranchScroll = GUILayout.BeginScrollView(mBranchScroll);
+                    foreach (var item in mod.branches)
+                    {
+                        var selected = item.name == mod.Picked;
+                        var label = item.Label;
+                        if (GUILayout.Toggle(selected, label, option, GUILayout.Height(Scale(32))) != selected)
+                        {
+                            mBranches[mod.BranchKey] = item.name;
+                            mod.SelectBranch(item.name);
+                            if (mInstalls.TryGetValue(mod.slug, out var error) && !string.IsNullOrEmpty(error))
+                                mInstalls.Remove(mod.slug);
+                            mBranchMod = null;
+                        }
+                        if (selected && Event.current.type == EventType.Repaint)
+                        {
+                            var r = GUILayoutUtility.GetLastRect();
+                            if (r.width > option.CalcSize(ScratchContent(label)).x + IconSize(option))
+                                DrawIcon(Icon.Apply, r.xMax - option.padding.right + IconGap, r.center.y, option, cAccent);
+                        }
+                    }
+                    if (mBranchScrollable)
+                        GUILayout.EndScrollView();
+                });
+                var rect = new Rect(Mathf.Clamp(b.x, 0, Screen.width - width), y, width, height);
+                mBranchList = GUILayout.Window(mBranchListId, rect, mBranchListDelegate, "", dropdownList, GUILayout.Width(width), GUILayout.Height(height));
+                GUI.BringWindowToFront(mBranchListId);
+            }
+
+            // Like the installer, keep the version picker beside the mod name and the action at the right.
 #if IL2CPP
             [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
 #endif
             void DrawFound(FoundMod mod)
             {
                 var slug = mod.slug ?? "";
-                if (!mBranches.TryGetValue(slug, out var branch))
-                    branch = mod.branch;
-                var selected = mod.branches?.Find(b => b.name == branch);
-                var version = selected?.version;
-                if (string.IsNullOrEmpty(version) && (selected == null || selected.@default))
-                    version = mod.version;
+                var branch = mod.Picked;
+                var version = mod.TargetVersion;
+                var working = mInstalls.TryGetValue(slug, out var asked) && asked == null;
+                var canPick = slug.Length > 0 && !working && asked != "" && !mod.queued;
                 GUILayout.BeginHorizontal(row);
                 var body = mod.Description;
                 GUILayout.BeginHorizontal(GUILayout.ExpandWidth(true));
@@ -716,7 +795,22 @@ namespace UnityModManagerNet
                 GUILayout.BeginHorizontal();
                 // A zero minimum tells Unity's wrapping layout to measure the longest word again.
                 GUILayout.Label(mod.name, modName, GUILayout.MinWidth(1), GUILayout.ExpandWidth(false));
-                GUILayout.Label(version ?? "", inlineMuted, GUILayout.MinWidth(1), GUILayout.ExpandWidth(false));
+                if (canPick && mod.branches?.Count > 1)
+                {
+                    if (DropdownButton(mod.PickerLabel, chip, GUILayout.ExpandWidth(false)))
+                    {
+                        mBranchMod = mBranchMod == mod ? null : mod;
+                        mBranchScroll = Vector2.zero;
+                    }
+                    if (Event.current.type == EventType.Repaint)
+                    {
+                        var r = GUILayoutUtility.GetLastRect();
+                        var p = GUIUtility.GUIToScreenPoint(r.position);
+                        mod.BranchButton = new Rect(p.x, p.y, r.width, r.height);
+                    }
+                }
+                else
+                    GUILayout.Label(version ?? "", inlineMuted, GUILayout.MinWidth(1), GUILayout.ExpandWidth(false));
                 if (!string.IsNullOrEmpty(mod.author))
                     GUILayout.Label("· " + mod.author, inlineMuted, GUILayout.MinWidth(1), GUILayout.ExpandWidth(false));
                 var source = Array.Find(mProviders, p => p.id == mod.provider);
@@ -757,19 +851,6 @@ namespace UnityModManagerNet
 
                 // Empty when it isn't installed.
                 var installed = string.IsNullOrEmpty(mod.installed) ? null : mod.installed;
-                mInstalls.TryGetValue(slug, out var asked);
-                var working = slug.Length > 0 && mInstalls.ContainsKey(slug) && asked == null;
-
-                // The branches of a mod that has more than one, the picked one lit.
-                var branches = mod.branches != null && mod.branches.Count > 1;
-                if (branches && !working && asked != "" && !mod.queued)
-                {
-                    GUILayout.BeginHorizontal(segments, GUILayout.ExpandWidth(false));
-                    foreach (var b in mod.branches)
-                        if (GUILayout.Toggle(b.name == branch, b.name, segment, GUILayout.MinWidth(Scale(32)), GUILayout.ExpandWidth(false)) && b.name != branch)
-                            mBranches[slug] = branch = b.name;
-                    GUILayout.EndHorizontal();
-                }
                 var current = installed != null && branch == mod.branch && (string.IsNullOrEmpty(version) || string.Equals(installed, version, StringComparison.OrdinalIgnoreCase));
                 if (working)
                     UpdateRing(mInstallProgress.TryGetValue(slug, out var percent) ? percent : -1, T("working"));
@@ -779,7 +860,7 @@ namespace UnityModManagerNet
                     IconLabel(Icon.Error, T("explore.failed"), inlineDanger, GUILayout.ExpandWidth(false));
                 else if (current)
                     IconLabel(Icon.Apply, T("installed"), inlineMuted, GUILayout.ExpandWidth(false));
-                if (slug.Length > 0 && !working && asked != "" && !mod.queued && mod.compatible && !current
+                if (canPick && mod.compatible && !current
                     && IconButton(installed == null ? Icon.Install : Icon.Update, T(installed == null ? "install" : branch != mod.branch ? "branch.switch" : "update"), chipPrimary, GUILayout.ExpandWidth(false)))
                     Install(mod, branch);
                 GUILayout.EndHorizontal();

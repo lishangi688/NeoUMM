@@ -62,7 +62,7 @@
 .demo .views { gap: .25rem; overflow-x: auto; flex-shrink: 0 }
 .demo .views button:focus-visible { outline-offset: -2px }
 .views button { height: 2.125rem; padding-inline: .75rem; font-weight: 600 }
-.views [data-reset] { margin-left: auto; font-weight: 400 }
+.views [data-check] { margin-left: auto; font-weight: 400 }
 .workspace { flex: 1; margin: .875rem 0; overflow: auto; scrollbar-width: thin; color: #e4e4e7 }
 .demo .tools { gap: .5rem; margin-bottom: 1rem; flex-wrap: wrap }
 .search, .tools > input { flex: 1; min-width: 7rem; border-radius: .375rem; background: #101012; padding-inline: .5rem }
@@ -95,11 +95,22 @@
 .results h3 { padding-top: .6rem }
 .results h3 small, .mod-info b { margin-right: .25rem }
 .mod-list, .demo-card { background: #1d1d20; border-radius: .5625rem; overflow: hidden; margin: 0 .25rem .625rem 0 }
-.mod-row { padding: .625rem .75rem; min-height: 3.5rem }
+.mod-row { padding: .5rem .75rem; min-height: 2.75rem }
 .mod-row + .mod-row { border-top: 1px solid var(--line) }
 .mod-row:hover { background: #27272b }
 .mod-info { flex: 1; color: #f6f6f7 }
-.mod-info small:last-child { display: block; margin-top: .1875rem; text-overflow: ellipsis; overflow: hidden }
+.providers { display: flex; background: #27272b; border-radius: .375rem; padding: 1px }
+.providers button { flex: 1; justify-content: center; min-width: 5.75rem }
+.providers button[aria-pressed=true] { background: #101012; color: #f6f6f7 }
+.demo [data-refresh] { padding: .375rem }
+.demo .advanced { border: 0; padding: 0 }
+.advanced summary { justify-content: center; font-size: inherit; min-height: 1.75rem; padding: .25rem; background: #27272b; border-radius: .375rem; margin-bottom: .75rem }
+.demo .advanced summary::after { content: none }
+.advanced summary::before { content: "▸" }
+.advanced[open] summary::before { content: "▾" }
+.advanced .demo-card > div { margin: 0; flex-wrap: wrap }
+.advanced small { margin-left: auto }
+.advanced p { margin: .375rem 0 0 }
 .mod-row input:not(:checked) + .mod-info { color: var(--muted) }
 .source { width: 5.625rem }
 .mod-row button { padding-inline: .375rem }
@@ -127,9 +138,11 @@
 .demo output { position: absolute; inset: auto 1rem 4rem; padding: .75rem; background: #313136; border-radius: .5rem; text-align: center; pointer-events: none }
 @container (max-width: 45rem) {
   .demo { padding-inline: .75rem }
-  .demo [data-reset] span, .source { display: none }
+  .demo [data-check] span, .source { display: none }
   .views button { padding-inline: .5rem }
   .demo .search { flex-basis: 75% }
+  .providers { width: 100% }
+  .providers button { min-width: 0 }
   .tools .vanilla { margin-right: auto }
   .tools input:not([type=checkbox]) { height: 2.125rem; font-size: 1rem }
 }
@@ -139,7 +152,7 @@
   .game strong { font-size: 1.125rem; padding-right: .5rem; margin-right: 0 }
   .demo .views { justify-content: space-between; gap: 0 }
   .views button { flex-direction: column; justify-content: center; height: 3.25rem; gap: .25rem; padding-inline: .25rem; font-size: .8125rem }
-  .views [data-reset] { margin: 0 }
+  .views [data-check] { margin: 0 }
   .demo .mod-row, .demo .demo-bottom { gap: .375rem }
   .mod-row { padding-inline: .5rem }
   .demo button { font-size: .8125rem }
@@ -150,11 +163,11 @@
   .demo-card { margin-right: 0; padding: .625rem }
 }
 @container (max-width: 22rem) {
-  .views [data-reset] { position: absolute; right: .5rem; top: 0 }
+  .views [data-check] { position: absolute; right: .5rem; top: 0 }
   .game { padding-right: 1.5rem }
   .game small, .demo-bottom [data-profile] span, .tools > small { display: none }
   .demo .views { gap: 0 }
   .views button { padding-inline: 0; letter-spacing: -.025em }
-  .views [data-reset] { width: 1.75rem; height: 3.375rem }
+  .views [data-check] { width: 1.75rem; height: 3.375rem }
   .demo .vanilla { padding-inline: .2rem }
 }

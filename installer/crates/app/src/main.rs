@@ -10,6 +10,7 @@ mod icons;
 #[cfg(windows)]
 mod win;
 
+use neoumm_core::fsx::display_path;
 use neoumm_core::game::{BootstrapPlan, ExistingSetup, GameInstall, GameModule, LoadReport, MigrationPlan, Step};
 use neoumm_core::journal::{Transaction, TxStatus};
 use neoumm_core::layout::{FoundMod, ModKind};
@@ -229,7 +230,14 @@ impl App {
         self.scan_game(g, false);
     }
 
-    fn scan_game(&mut self, g: GameInstall, manual: bool) {
+    fn reload_local(&mut self) {
+        if self.busy.is_empty() && self.wizard.is_none() && self.confirm.is_none() && self.mod_details.is_none()
+            && let Some(g) = self.game() {
+            self.scan_game(g, true);
+        }
+    }
+
+    fn scan_game(&mut self, g: GameInstall, local_only: bool) {
         *self.watch.lock().unwrap() = Some(g.clone());
         self.scan_seq += 1;
         let seq = self.scan_seq;
@@ -244,7 +252,7 @@ impl App {
             if setup.loaders.iter().any(|l| l.kind == "neoumm") {
                 let _ = neoumm_core::game::install_helper(&g.root);
             }
-            Msg::Scanned(seq, manual, Box::new(Scan {
+            Msg::Scanned(seq, local_only, Box::new(Scan {
                 mods: layout::scan(&g.root),
                 st: state::load(&g.root).unwrap_or_default(),
                 report: module_of(&g).load_report(&g),
@@ -479,7 +487,7 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
                 }
                 s.games = v;
             }
-            Msg::Scanned(seq, manual, x) => {
+            Msg::Scanned(seq, local_only, x) => {
                 if seq != s.scan_seq {
                     continue;
                 }
@@ -501,6 +509,11 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
                 if !foreign && s.wizard == Some(Wizard::Preview) {
                     s.wizard = None;
                 }
+                if local_only {
+                    s.updates.retain(|(slug, version, _)| x.st.mods.iter().any(|i| i.slug == *slug && i.version == *version));
+                    s.scan = Some(*x);
+                    continue;
+                }
                 let queued = x.pending > 0 && !x.running;
                 // A NeoUMM older than this installer's, or the same version with different files (hash/config/runtime),
                 // is updated on its own; a newer, unknown, or Vanilla UMM one is left alone.
@@ -511,7 +524,7 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
                     && !s.runtime_tried.contains(&x.game.root))
                     .then(|| (x.runtime.clone().unwrap_or_default(), x.boot.version.clone()));
                 s.scan = Some(*x);
-                check_updates(s, manual);
+                check_updates(s, false);
                 // Changes queued while the game ran, and it isn't running now (it closed while the app was shut).
                 if queued && !s.running && !s.pending_tried {
                     s.pending_tried = true;
@@ -862,6 +875,16 @@ fn launch_actions(s: &App, k: &Kit) -> El {
             )
 }
 
+fn on_key(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != rune::Key::Function(5) || ev.mods != Default::default() {
+        return false;
+    }
+    if !tx.key_repeat() {
+        s.reload_local();
+    }
+    true
+}
+
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = kit(cx.system_dark());
     cx.focus_ring(2.0, 2.0, k.c.border_focus);
@@ -974,15 +997,9 @@ fn shell(s: &App, k: &Kit) -> El {
                 }),
         );
     }
-    nav = nav.child(spacer()).child(Button::new(t!("refresh")).icon(&icons::RELOAD).variant(ButtonVariant::GhostMuted)
-        .disabled(s.scan.is_none() || !s.busy.is_empty()).on_press(|s: &mut App| {
-            if let Some(g) = s.game() {
-                s.scan_game(g, true);
-                if s.screen == Screen::Explore {
-                    s.go_page(s.remote_page.max(1));
-                }
-            }
-        }).build(k).key("refresh"));
+    nav = nav.child(spacer()).child(Button::new(t!("updates.check")).icon(&icons::UPDATE).variant(ButtonVariant::GhostMuted)
+        .disabled(s.scan.is_none() || !s.busy.is_empty()).on_press(|s: &mut App| check_updates(s, true))
+        .build(k).key("check-updates"));
     let mut head = col().w_full().child(head).child(nav);
     if let Some(x) = &s.scan {
         let tools = match s.screen {
@@ -1174,11 +1191,9 @@ fn mods_screen(s: &App, k: &Kit) -> El {
                     s.change(t!("job.toggling"), move |g| ops::set_enabled(g, &key, !on).map(outcome));
                 }).mr(2.0))
                 // NeoUMM: a mod's name is bright when it is on, muted when off.
-                .child(col().grow(1.0).min_w(0.0).gap(3.0)
-                    .child(row().w_full().center_y().gap(8.0)
-                        .child(text(m.name.clone()).font(k.ty.ui_medium).color(if on { theme::text_strong() } else { theme::text2() }).truncate().shrink().min_w(0.0))
-                        .child(muted(k, version).truncate()))
-                    .child(muted(k, m.key.clone()).w_full().truncate_middle()));
+                .child(row().grow(1.0).min_w(0.0).center_y().gap(8.0)
+                    .child(text(m.name.clone()).font(k.ty.ui_medium).color(if on { theme::text_strong() } else { theme::text2() }).truncate().shrink().min_w(0.0))
+                    .child(muted(k, version).truncate()));
             if let Some(i) = managed
                 && let Some((_, _, to)) = s.updates.iter().find(|u| u.0 == i.slug) {
                 let (slug, pid, pick) = (i.slug.clone(), i.provider.clone(), i.pick());
@@ -1230,6 +1245,8 @@ fn explore_toolbar(s: &App, k: &Kit) -> El {
             .gap(8.0)
             .center_y()
             .child(TextInput::new(&s.explore).placeholder(t!("explore.search_enter")).leading_icon(&icons::SEARCH).on_edit(|s: &mut App| &mut s.explore).on_submit(|s: &mut App, _: &mut Tx| s.load_remote()).build(k).grow(1.0).min_w(0.0))
+            .child(rune_kit::IconButton::new(&icons::RELOAD).label(t!("refresh")).disabled(!s.busy.is_empty())
+                .on_press(|s: &mut App| s.go_page(s.remote_page.max(1))).build(k).key("refresh-results"))
             .child(SegmentedControl::new(&names, Some(tab)).fit().on_pick(|s: &mut App, i: usize, _: &mut Tx| {
                 s.provider_tab = i;
                 s.load_remote();
@@ -1506,7 +1523,7 @@ fn settings_screen(s: &App, k: &Kit) -> El {
         };
         let mut c = card(k, "game")
             .child(heading(k, t!("settings.game")))
-            .child(label(k, x.game.root.display().to_string()))
+            .child(label(k, display_path(&x.game.root)).w_full().truncate_middle())
             .child(muted(k, format!("{} {} · {:?} · {} · {}{}", x.game.name, x.game.version, x.game.platform, runtime_label(x.game.runtime), x.game.store, x.game.branch.as_deref().map(|b| format!(" ({b})")).unwrap_or_default())))
             .child(muted(k, runtime_status));
         if let Some(opt) = &boot.launch_option {
@@ -1534,6 +1551,12 @@ fn settings_screen(s: &App, k: &Kit) -> El {
 
 fn advanced_settings(s: &App, k: &Kit) -> El {
     let mut out = col().key("advanced").w_full().gap(12.0);
+    out = out.child(card(k, "local-mods")
+        .child(row().w_full().center_y().gap(10.0)
+            .child(heading(k, t!("settings.reload_mods"))).child(spacer()).child(muted(k, "F5"))
+            .child(Button::new(t!("settings.reload")).icon(&icons::RELOAD).control_size(ControlSize::Small)
+                .disabled(s.scan.is_none() || !s.busy.is_empty()).on_press(App::reload_local).build(k).key("reload-local")))
+        .child(muted(k, t!("settings.reload_hint")).w_full().wrap()));
     // Providers
     let mut pc = card(k, "providers").child(heading(k, t!("providers.title")));
     for p in s.providers() {
@@ -1682,7 +1705,7 @@ fn settings_options(s: &App, k: &Kit, mut out: El) -> El {
     if let Some(x) = &s.scan {
         let logs = module_of(&x.game).log_paths(&x.game).into_iter().map(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let folder = path.parent().unwrap_or(&path).display().to_string();
+            let folder = display_path(path.parent().unwrap_or(&path));
             row().w_full().center_y().gap(10.0).py(6.0)
                 .child(text(name).font(k.ty.ui_medium).color(theme::text_strong()).w(110.0))
                 .child(muted(k, folder).grow(1.0).min_w(0.0).truncate_middle())
@@ -1779,7 +1802,7 @@ fn wizard_detect(s: &App, k: &Kit) -> El {
         }
         let info = format!("{:?} · {} · {}{}", g.platform, runtime_label(g.runtime), g.store, g.branch.as_deref().map(|b| format!(" · {b}")).unwrap_or_default());
         games.push(row().key(format!("game-{}", g.root.display())).w_full().py(12.0).gap(16.0).center_y()
-            .child(col().grow(1.0).min_w(0.0).gap(5.0).child(name).child(muted(k, g.root.display().to_string()).w_full().truncate_middle()))
+            .child(col().grow(1.0).min_w(0.0).gap(5.0).child(name).child(muted(k, display_path(&g.root)).w_full().truncate_middle()))
             .child(muted(k, info))
             .child(Button::new(if current { t!("wizard.current") } else { t!("wizard.use_this") })
                 .variant(if current { ButtonVariant::Ghost } else { ButtonVariant::Contrast })
@@ -1832,7 +1855,7 @@ fn wizard_preview(s: &App, k: &Kit) -> El {
     if x.setup.loaders.is_empty() {
         found = found.child(muted(k, t!("none")));
     }
-    out = out.child(card(k, "where").child(heading(k, x.game.root.display().to_string())).child(found).child(muted(k, tn!("mods.count", x.mods.len()))));
+    out = out.child(card(k, "where").child(heading(k, display_path(&x.game.root)).w_full().truncate_middle()).child(found).child(muted(k, tn!("mods.count", x.mods.len()))));
     let mut changes = card(k, "steps").child(heading(k, t!("wizard.changes")));
     for st in &p.steps {
         let (what, why) = match st {
@@ -2093,6 +2116,7 @@ fn main() {
             families: ("Pretendard, Noto Sans SC", "ui-monospace"),
             setup: Some(setup),
             poll: Some(poll),
+            on_key: Some(on_key),
             min_size: Some((760.0, 520.0)),
             ..AppSpec::new("NeoUMM Installer", (980.0, 680.0), init, view)
         })
@@ -2159,7 +2183,7 @@ mod tests {
         let mut rt = rune::Runtime::new(s, view, (960.0, 720.0), rune::Env::new(false, 1.0));
         rt.frame(0.0);
         let [x, y, w, h] = rt.presented("tab-4").unwrap().0;
-        let [rx, ry, _, _] = rt.presented("refresh").unwrap().0;
+        let [rx, ry, _, _] = rt.presented("check-updates").unwrap().0;
         assert!(h <= 36.0 && x + w <= rx && (ry - y).abs() < 10.0);
         let [lx, ly, w, _] = rt.presented("launch").unwrap().0;
         assert!(lx + w > 920.0 && ly > 640.0);
@@ -2225,6 +2249,23 @@ mod tests {
         rt.frame(0.0);
         let [_, y, _, height] = rt.presented("mod-description").unwrap().0;
         assert!(height > 0.0 && y >= 0.0 && y + height <= 800.0);
+    }
+
+    #[test]
+    fn f5_reloads_local_mods_without_checking_updates() {
+        let mut s = init();
+        s.demo = true;
+        scene(&mut s, Screen::Mods);
+        let mut tx = Tx::default();
+        let seq = s.scan_seq;
+        let key = rune::KeyEvent { key: rune::Key::Function(5), mods: Default::default() };
+        assert!(on_key(&mut s, &key, &mut tx));
+        assert_eq!(s.scan_seq, seq + 1);
+        s.demo = false;
+        let jobs = s.next_job;
+        s.tx.send(Msg::Scanned(s.scan_seq, true, Box::new(demo_scan()))).unwrap();
+        poll(&mut s, 0.0, &mut tx);
+        assert_eq!(s.next_job, jobs);
     }
 
     #[test]

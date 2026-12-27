@@ -90,6 +90,14 @@ pub fn canonicalize(p: &Path) -> std::io::Result<PathBuf> {
     if cfg!(windows) { Ok(strip_verbatim(c)) } else { Ok(c) }
 }
 
+pub fn display_path(p: &Path) -> String {
+    if cfg!(windows) {
+        strip_verbatim(p.to_owned()).display().to_string()
+    } else {
+        p.display().to_string()
+    }
+}
+
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     let Some(s) = p.to_str() else { return p };
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {

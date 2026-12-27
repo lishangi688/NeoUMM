@@ -6,6 +6,9 @@
   const labels = {
     ko: {
       confirm: '$ 프로필을 적용할까요?', cancel: '취소',
+      check: '업데이트 확인', latest: '모든 모드가 최신이에요.', all: '전체', refreshed: '검색 결과를 새로고침했어요.',
+      advanced: '고급 설정', reloadMods: '모드 목록 다시 읽기', reload: '다시 읽기', restart: '미리보기 초기화',
+      hint: '모드 파일을 직접 추가하거나 수정한 경우 사용하세요.', loaded: '미리보기 모드 목록을 다시 읽었어요.',
       refresh: '새로고침', search: '모드 검색', count: '모드 $개', file: '파일로 설치', manual: '직접 설치',
       update: '업데이트', remove: '삭제', play: '실행', vanilla: '바닐라로 실행', install: '설치',
       installed: '설치됨', none: '표시할 모드가 없어요.', empty: '변경 기록이 없어요.', use: '적용', active: '사용 중', off: '꺼짐', on: '켜짐',
@@ -16,6 +19,9 @@
     },
     en: {
       confirm: 'Apply $?', cancel: 'Cancel',
+      check: 'Check for updates', latest: 'Everything is up to date.', all: 'All', refreshed: 'Search results refreshed.',
+      advanced: 'Advanced settings', reloadMods: 'Reload mod list', reload: 'Reload', restart: 'Reset preview',
+      hint: 'Reload the list after adding or editing mod files manually.', loaded: 'Preview mod list reloaded.',
       refresh: 'Refresh', search: 'Search mods', count: '$ mods', file: 'Install from file', manual: 'manual',
       update: 'Update', remove: 'Remove', play: 'Play', vanilla: 'Play vanilla', install: 'Install',
       installed: 'Installed', none: 'No mods to show.', empty: 'No changes yet.', use: 'Use', active: 'Active', off: 'Off', on: 'On',
@@ -26,6 +32,9 @@
     },
     'zh-CN': {
       confirm: '应用配置 $？', cancel: '取消',
+      check: '检查更新', latest: '所有模组均为最新。', all: '全部', refreshed: '搜索结果已刷新。',
+      advanced: '高级设置', reloadMods: '重新加载模组列表', reload: '重新加载', restart: '重置预览',
+      hint: '手动添加或修改模组文件后，请重新加载列表。', loaded: '已重新加载预览模组列表。',
       refresh: '刷新', search: '搜索模组', count: '$ 个模组', file: '从文件安装', manual: '手动安装',
       update: '更新', remove: '删除', play: '启动', vanilla: '以原版启动', install: '安装',
       installed: '已安装', none: '没有可显示的模组。', empty: '暂无更改记录。', use: '使用', active: '使用中', off: '关闭', on: '开启',
@@ -81,36 +90,51 @@
     const explore = view === 'explore';
     workspace.innerHTML = `<div class="tools">
       <label class="search">${icon('search')}<input type="search" placeholder="${t.search}" aria-label="${t.search}"></label>
-      ${explore ? '' : `<small>${count(Object.keys(state.mods).length)}</small>
+      ${explore ? `<button data-refresh class="solid" aria-label="${t.refresh}" title="${t.refresh}">${icon('reload')}</button>
+      <div class="providers"><button data-provider="" aria-pressed="true">${t.all}</button><button data-provider="modlist.org" aria-pressed="false">modlist.org</button><button data-provider="tuf" aria-pressed="false">TUF</button></div>` : `<small>${count(Object.keys(state.mods).length)}</small>
       <label class="vanilla"><input type="checkbox" role="switch" ${state.vanilla ? 'checked' : ''}>Vanilla UMM</label>
       <button class="solid" data-file>${icon('manual')}${t.file}</button>`}
     </div><div class="results"></div>`;
     const search = workspace.querySelector('input[type=search]');
     const results = workspace.querySelector('.results');
+    let provider = '';
     function filter() {
       const query = search.value.trim().toLowerCase();
       results.replaceChildren();
-      for (const group of ['UMM', 'MelonLoader']) {
+      for (const group of explore ? [null] : ['UMM', 'MelonLoader']) {
         const rows = catalog.map(([name, version, loader, source], i) => {
           const installed = i in state.mods;
           const folder = `Mods/${name.replaceAll(' ', '')}`;
-          if (group !== loader || !(explore || installed) || !`${name} ${folder}`.toLowerCase().includes(query)) return '';
+          if (explore ? !source || (provider && provider !== source) : group !== loader || !installed) return '';
+          if (!`${name} ${folder}`.toLowerCase().includes(query)) return '';
           const enabled = state.mods[i];
           const update = i === 0 && !state.updated && installed;
           return `<div class="mod-row">
             ${explore ? '' : `<input type="checkbox" role="switch" aria-label="${name}" data-mod="${i}" ${enabled ? 'checked' : ''}>`}
-            <div class="mod-info"><b>${name}</b> <small>${!i && state.updated ? '2.2.0' : version}</small><small>${folder}</small></div>
+            <div class="mod-info"><b>${name}</b> <small>${!i && state.updated ? '2.2.0' : version}</small></div>
             ${update ? `<button class="update" data-update="${i}">${icon('update')}${t.update} 2.2.0</button>` : ''}
             <small class="source">${source || t.manual}</small>
             ${!explore ? `<button data-remove="${i}" aria-label="${t.remove} ${name}">${icon('delete')}</button>`
               : installed ? `<small>${t.installed}</small>` : `<button class="mint" data-install="${i}">${t.install}</button>`}
           </div>`;
         }).filter(Boolean);
-        if (rows.length) results.insertAdjacentHTML('beforeend', `<h3>${group} <small>${rows.length}</small></h3><div class="mod-list">${rows.join('')}</div>`);
+        if (rows.length) results.insertAdjacentHTML('beforeend', `${explore ? '' : `<h3>${group} <small>${rows.length}</small></h3>`}<div class="mod-list">${rows.join('')}</div>`);
       }
       if (!results.children.length) results.textContent = t.none;
     }
     search.oninput = filter;
+    if (explore) {
+      const providers = workspace.querySelectorAll('[data-provider]');
+      for (const button of providers) button.onclick = () => {
+        provider = button.dataset.provider;
+        for (const item of providers) item.setAttribute('aria-pressed', item === button);
+        filter();
+      };
+      workspace.querySelector('[data-refresh]').onclick = () => {
+        filter();
+        message(t.refreshed);
+      };
+    }
     results.onclick = event => {
       const button = event.target.closest('button');
       if (!button) return;
@@ -200,9 +224,10 @@
   function render() {
     t = labels[locale.value];
     notice.hidden = true;
-    const refresh = demo.querySelector('[data-reset]');
-    refresh.querySelector('span').textContent = t.refresh;
-    refresh.setAttribute('aria-label', t.refresh);
+    const check = demo.querySelector('[data-check]');
+    check.querySelector('span').textContent = t.check;
+    check.setAttribute('aria-label', t.check);
+    check.title = t.check;
     demo.querySelector('[data-profile] span').textContent = current;
     demo.querySelector('[data-launch=vanilla]').textContent = t.vanilla;
     demo.querySelector('[data-launch=mods] span').textContent = t.play;
@@ -212,8 +237,13 @@
     if (view === 'profiles') profileList();
     if (view === 'history') historyList();
     if (view === 'settings') {
-      workspace.innerHTML = `<div class="demo-card"><h3>${t.game}</h3>A Dance of Fire and Ice 3.4.0 · Linux · Mono · Steam<div>NeoUMM 26.1.14 · ${t.installed}</div></div>
-        <div class="demo-card"><h3>${t.language}</h3><div class="languages"></div></div>`;
+      workspace.innerHTML = `<div class="demo-card"><h3>${t.game}</h3>A Dance of Fire and Ice 3.4.0 · Linux · Mono · Steam<div>NeoUMM 26.1.15 · ${t.installed}</div></div>
+        <div class="demo-card"><h3>${t.language}</h3><div class="languages"></div></div>
+        <details class="advanced"><summary>${t.advanced}</summary>
+          <div class="demo-card"><div><b>${t.reloadMods}</b><small>F5</small>
+            <button class="solid" data-reload>${icon('reload')}${t.reload}</button></div><p>${t.hint}</p></div>
+          <button data-reset>${icon('undo')}${t.restart}</button>
+        </details>`;
       for (const option of locale.options) {
         const button = document.createElement('button');
         button.textContent = option.textContent;
@@ -232,6 +262,10 @@
     if (button.dataset.view) {
       view = button.dataset.view;
       render();
+    } else if (button.hasAttribute('data-check')) {
+      message(0 in active().mods && !active().updated ? `Quartz · ${t.update} 2.2.0` : t.latest);
+    } else if (button.hasAttribute('data-reload')) {
+      message(t.loaded);
     } else if (button.hasAttribute('data-reset')) {
       reset();
       render();
